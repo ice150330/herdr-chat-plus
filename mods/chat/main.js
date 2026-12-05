@@ -3792,6 +3792,9 @@ export default class Chat extends View {
 
   resetOutline() {
     this.entryHeights = new Map();
+    this.mountedRows = new Set();
+    this.aboveDelta = 0;
+    this.suppressTopShift = false;
     this.measuredInnerW = null;
     this.bannerH = 0;
     this.pendingJumpKey = null;
@@ -4356,17 +4359,81 @@ export default class Chat extends View {
     this.contentInnerW = Math.max(200, this.width - leftSide - rightSide);
     if (this.measuredInnerW != null && Math.abs(this.measuredInnerW - this.contentInnerW) > 2) {
       this.entryHeights?.clear?.();
+      this.mountedRows?.clear?.();
     }
     this.measuredInnerW = this.contentInnerW;
     const canCull = hasOutline && typeof isRowInViewport === "function"
       && this.viewH > 0 && this.contentH > this.viewH + 120 && !this.pendingJumpKey;
     const scrollTopY = canCull ? Math.max(0, this.contentH - this.viewH - this.off) : 0;
+    this.mountedRows ??= new Set();
+    const prevMounted = this.mountedRows;
+    const nextMounted = new Set();
+    let aboveCullTransition = false;
+    const rowElements = rendered.map((entry, index, entries) => {
+      const previous = entries[index - 1];
+      const tight = previous && ((["assistant", "tools", "thinking", "thought_group"].includes(previous.kind) && ["assistant", "tools", "thinking", "thought_group"].includes(entry.kind)) || entry.kind === "changes");
+      const completed = entry.kind === "notice" && entry.event === "completed";
+      const mt = typeof rowMargin === "function" ? rowMargin(entries, index) : (index ? completed ? 0 : tight ? 8 : 18 : 0);
+      const rowKey = typeof rowKeyOf === "function" ? rowKeyOf(entry, index) : (entry.key ?? (entry.kind === "pending" ? `pending-${entry.index}` : `row-${index}`));
+      const measuredH = this.entryHeights?.get?.(rowKey);
+      const rowY = offsets?.get?.(rowKey);
+      const wasMounted = prevMounted.has(rowKey);
+      // Hysteresis: mount within 600px of viewport, keep mounted until >1100px away
+      // so long replies never ping-pong across the culling boundary.
+      const overscan = wasMounted ? 1100 : 600;
+      const shouldCull = canCull && index < entries.length - 1
+        && Number.isFinite(measuredH) && measuredH >= 0 && Number.isFinite(rowY)
+        && this.hovered !== entry.key
+        && !isRowInViewport(rowY, measuredH, scrollTopY, this.viewH, overscan);
+      if (shouldCull) {
+        if (wasMounted && rowY < scrollTopY) aboveCullTransition = true;
+        return div().id(`ph-${rowKey}`).w_full().h(measuredH).mt(mt);
+      }
+      nextMounted.add(rowKey);
+      if (!wasMounted && prevMounted.size > 0 && Number.isFinite(rowY) && rowY < scrollTopY) {
+        aboveCullTransition = true;
+      }
+      const copyReply = copyAtChange.get(entry.key);
+      return v_flex().id(`wrap-${rowKey}`).w_full().mt(mt)
+        .on_size_change((size, cx) => {
+          this.entryHeights ??= new Map();
+          const prevH = this.entryHeights.get(rowKey);
+          if (prevH === size.height) return;
+          this.entryHeights.set(rowKey, size.height);
+          if (Number.isFinite(prevH) && Number.isFinite(rowY) && rowY < scrollTopY && !this.anchorCard && !this.pendingJumpKey) {
+            this.aboveDelta = (this.aboveDelta ?? 0) + (size.height - prevH);
+          }
+          if (this.pendingJumpKey && hasOutline && this.contentH > 0) {
+            const freshOffsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
+            const targetY = freshOffsets.get(this.pendingJumpKey);
+            if (Number.isFinite(targetY)) {
+              const nextOff = jumpOffset(targetY, this.contentH, this.viewH, 20);
+              const settled = typeof allMeasuredUpTo === "function"
+                ? allMeasuredUpTo(rendered, this.pendingJumpKey, this.entryHeights)
+                : rowKey === this.pendingJumpKey;
+              if (settled) this.pendingJumpKey = null;
+              if (nextOff !== this.off) { this.off = nextOff; this.clamp(); cx.notify(); }
+            }
+          }
+        })
+        .child(entry.kind === "pending"
+          ? this.queued(entry.message, entry.index, t) : copyReply
+            ? v_flex().id(`copy-after-${entry.key}`).w_full()
+              .child(this.entry(entry, t, index === entries.length - 1, entries[index + 1]?.kind))
+              .child(this.replyCopy(copyReply, t))
+            : this.entry(entry, t, index === entries.length - 1,
+              deferCopy.has(entry.key) ? "changes" : entries[index + 1]?.kind));
+    });
+    this.mountedRows = nextMounted;
+    if (aboveCullTransition) this.suppressTopShift = true;
     const content = v_flex().id("content").absolute().left(0).right(0).top(this.contentH > 0 ? this.viewH - this.contentH + this.off : 0).pl(leftSide).pr(rightSide).py(24).gap(0)
       .on_size_change((size, cx) => {
         if (this.pendingJumpKey && hasOutline) {
           this.anchorCard = false;
           this.earlier = false;
           this.grew = false;
+          this.aboveDelta = 0;
+          this.suppressTopShift = false;
           this.contentH = size.height;
           const freshOffsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
           const targetY = freshOffsets.get(this.pendingJumpKey);
@@ -4383,10 +4450,24 @@ export default class Chat extends View {
           cx.notify();
           return;
         }
-        if (size.height === this.contentH) { this.anchorCard = false; return; }
-        // Position from the measured top, not the new bottom: height changes
-        // must not move the whole page for a frame before this correction.
-        if ((this.off > 0 || this.anchorCard) && this.contentH > 0 && !this.earlier) this.off += size.height - this.contentH;
+        if (size.height === this.contentH) {
+          this.anchorCard = false;
+          this.aboveDelta = 0;
+          this.suppressTopShift = false;
+          return;
+        }
+        const totalDelta = size.height - this.contentH;
+        const aboveDelta = this.aboveDelta ?? 0;
+        const bottomDelta = totalDelta - aboveDelta;
+        this.aboveDelta = 0;
+        const suppress = Boolean(this.suppressTopShift);
+        this.suppressTopShift = false;
+        // Because `this.off` is measured from the bottom, height changes ABOVE
+        // the viewport already keep the viewport stationary without touching `off`.
+        // Only apply bottom-growth or explicit card-anchor compensation.
+        if ((this.off > 0 || this.anchorCard) && this.contentH > 0 && !this.earlier && !suppress) {
+          this.off += this.anchorCard ? totalDelta : bottomDelta;
+        }
         this.anchorCard = false;
         this.earlier = false;
         this.grew = false;
@@ -4404,47 +4485,7 @@ export default class Chat extends View {
         .child(div().id("load-earlier-history").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
           .hover(style => style.bg(t.hover)).on_click((_e, cx) => this.loadEarlier(cx))
           .child(this.historyLoading ? "Loading earlier history…" : "Load earlier history"))))
-      .children(rendered.map((entry, index, entries) => {
-        const previous = entries[index - 1];
-        const tight = previous && ((["assistant", "tools", "thinking"].includes(previous.kind) && ["assistant", "tools", "thinking"].includes(entry.kind)) || entry.kind === "changes");
-        const completed = entry.kind === "notice" && entry.event === "completed";
-        const mt = typeof rowMargin === "function" ? rowMargin(entries, index) : (index ? completed ? 0 : tight ? 8 : 18 : 0);
-        const rowKey = typeof rowKeyOf === "function" ? rowKeyOf(entry, index) : (entry.key ?? (entry.kind === "pending" ? `pending-${entry.index}` : `row-${index}`));
-        const measuredH = this.entryHeights?.get?.(rowKey);
-        const rowY = offsets?.get?.(rowKey);
-        if (canCull && index < entries.length - 1
-          && Number.isFinite(measuredH) && measuredH >= 0 && Number.isFinite(rowY)
-          && this.hovered !== entry.key
-          && !isRowInViewport(rowY, measuredH, scrollTopY, this.viewH, 560)) {
-          return div().id(`ph-${rowKey}`).w_full().h(measuredH).mt(mt);
-        }
-        const copyReply = copyAtChange.get(entry.key);
-        return v_flex().id(`wrap-${rowKey}`).w_full().mt(mt)
-          .on_size_change((size, cx) => {
-            this.entryHeights ??= new Map();
-            if (this.entryHeights.get(rowKey) === size.height) return;
-            this.entryHeights.set(rowKey, size.height);
-            if (this.pendingJumpKey && hasOutline && this.contentH > 0) {
-              const freshOffsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
-              const targetY = freshOffsets.get(this.pendingJumpKey);
-              if (Number.isFinite(targetY)) {
-                const nextOff = jumpOffset(targetY, this.contentH, this.viewH, 20);
-                const settled = typeof allMeasuredUpTo === "function"
-                  ? allMeasuredUpTo(rendered, this.pendingJumpKey, this.entryHeights)
-                  : rowKey === this.pendingJumpKey;
-                if (settled) this.pendingJumpKey = null;
-                if (nextOff !== this.off) { this.off = nextOff; this.clamp(); cx.notify(); }
-              }
-            }
-          })
-          .child(entry.kind === "pending"
-            ? this.queued(entry.message, entry.index, t) : copyReply
-              ? v_flex().id(`copy-after-${entry.key}`).w_full()
-                .child(this.entry(entry, t, index === entries.length - 1, entries[index + 1]?.kind))
-                .child(this.replyCopy(copyReply, t))
-              : this.entry(entry, t, index === entries.length - 1,
-                deferCopy.has(entry.key) ? "changes" : entries[index + 1]?.kind));
-      }))
+      .children(rowElements)
       .when(Boolean(streamText), (el) => el.child(v_flex().w_full().mt(streamMt).child(this.entry({ kind: "assistant", text: streamText, key: "streaming" }, t, true))))
       .when(Boolean(this.running), (el) => el.child(v_flex().w_full().mt(runMt).child(this.runningView(t))))
 ;

@@ -217,3 +217,97 @@ test("Scroll coalescing batches rapid 120Hz wheel events into 16ms frames and th
   assert.equal(light.colors.background, "#fafafa");
   assert.equal(layout.terminal_opacity, 1);
 });
+
+test("Long reply un-culling above viewport does not bounce scroll offset and honors hysteresis", () => {
+  const source = readFileSync(new URL("../mods/chat/main.js", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?;\n/gm, "")
+    .replace("export default class Chat", "class Chat");
+
+  const elements = new Map();
+  function element() {
+    const state = { children: [] };
+    let proxy;
+    proxy = new Proxy(state, {
+      get: (_target, key) => (...args) => {
+        if (key === "id") { state.id = args[0]; elements.set(args[0], state); }
+        else if (key === "on_size_change") state.resize = args[0];
+        else if (key === "when") { if (args[0]) args[1](proxy); }
+        else if (key === "child") state.children.push(args[0]);
+        else if (key === "children") state.children.push(...args[0]);
+        return proxy;
+      },
+    });
+    return proxy;
+  }
+
+  const Chat = runInNewContext(source + "\nChat", {
+    View: class {},
+    appWindow: () => ({ platform: "macos" }),
+    div: element,
+    v_flex: element,
+    h_flex: element,
+    withPending: (shown) => shown,
+    promptItems,
+    promptOffsets,
+    jumpOffset,
+    activePromptKey,
+    rowMargin,
+    rowKeyOf,
+    allMeasuredUpTo,
+    clampInnerScroll,
+    isRowInViewport,
+  });
+
+  // 10 turns where a5 is a massive 2200px reply
+  const ents = [];
+  const heights = new Map();
+  for (let i = 1; i <= 10; i++) {
+    ents.push({ key: `u${i}`, kind: "user", text: `Q${i}` });
+    ents.push({ key: `a${i}`, kind: "assistant", text: `A${i}` });
+    heights.set(`u${i}`, 60);
+    heights.set(`a${i}`, i === 5 ? 2200 : 500);
+  }
+  const view = Object.assign(Object.create(Chat.prototype), {
+    off: 0,
+    contentH: 8000,
+    viewH: 600,
+    width: 1200,
+    limit: 100,
+    open: new Set(),
+    t: {},
+    pending: [],
+    entryHeights: heights,
+    bannerH: 0,
+    settle() {},
+    shown: () => ({ start: 0, ents }),
+    streamShown: () => null,
+    entry: () => element(),
+  });
+  const cx = { notify() {} };
+
+  // Frame 1 at bottom: a5 is far above viewport and culled as ph-a5
+  view.body({});
+  assert.ok(elements.has("ph-a5"), "a5 should initially be culled at bottom");
+
+  // Compute exact scroll offset where a5 just enters the 600px top overscan
+  const offsets = promptOffsets(ents, heights, { padTop: 24, bannerH: 0 });
+  const a5Bottom = offsets.get("a5") + 2200;
+  // Place scrollTopY at a5Bottom + 500 (within 600px mount threshold, still above viewport)
+  const targetScrollTop = a5Bottom + 500;
+  view.off = view.contentH - view.viewH - targetScrollTop;
+  const offBeforeUncull = view.off;
+
+  elements.clear();
+  view.body({});
+  assert.ok(elements.has("wrap-a5"), "a5 should mount when within 600px overscan");
+
+  // Simulate a5 laying out 300px shorter than its placeholder -> content shrinks by 300px
+  elements.get("content").resize({ height: view.contentH - 300 }, cx);
+  assert.equal(view.off, offBeforeUncull, "un-culling above viewport must NOT push off backward");
+
+  // Scroll back down 200px (now 700px away, between 600px mount and 1100px cull) -> hysteresis keeps a5 mounted
+  view.off -= 200;
+  elements.clear();
+  view.body({});
+  assert.ok(elements.has("wrap-a5"), "hysteresis deadband (1100px) must keep a5 mounted without ping-pong");
+});

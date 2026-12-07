@@ -225,6 +225,16 @@ const AGY_MODES = [
   { id: "plan", label: "Plan mode", desc: "Antigravity plans and reads, and changes nothing" },
 ];
 const modesOf = (kind) => (kind === "codex" ? CODEX_MODES : kind === "agy" ? AGY_MODES : MODES);
+// Herdr 的 on_size_change 与鼠标滚轮/坐标返回的是已乘以 settings().zoom 的窗口像素，
+// 与布局设计像素（top/bottom/h/w 等）混用前必须除以 zoom，否则在非 100% 缩放下会产生倍增留白与偏移。
+const uiZoom = () => {
+  try {
+    const z = typeof settings === "function" ? Number(settings()?.zoom) : 1;
+    return Number.isFinite(z) && z > 0 ? z : 1;
+  } catch { return 1; }
+};
+const unzoom = (v) => v / uiZoom();
+
 const IS_WIN = () => {
   try {
     const p = typeof appWindow === "function" ? appWindow()?.platform : null;
@@ -1979,7 +1989,7 @@ export default class Chat extends View {
         : x.error ? div().text_size(12).text_color(t.blocked).child(x.error)
         : div().text_size(12.5).child(this.markdown(`side-${i}`, x.a)));
     const content = v_flex().id("side-content").absolute().left(0).right(0).bottom(-S.off).px(14).py(14).gap(18)
-      .on_size_change((size, cx) => { S.contentH = size.height; S.off = Math.max(0, Math.min(S.off, S.contentH - S.viewH)); cx.notify(); })
+      .on_size_change((size, cx) => { S.contentH = unzoom(size.height); S.off = Math.max(0, Math.min(S.off, S.contentH - S.viewH)); cx.notify(); })
       .when(S.items.length === 0, (el) => el.child(v_flex().gap(6).py(20).items_center().text_size(12).text_color(t.dim)
         .child("Ask a quick question about this conversation.")
         .child("The agent keeps working; nothing here is added to its chat.")))
@@ -1993,8 +2003,8 @@ export default class Chat extends View {
         .child(div().id("side-close").px(6).py(2).rounded(5).cursor_pointer().text_color(t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { S.open = false; this.input.focus(); cx.notify(); }).child("×")))
       .child(div().id("side-scroll").relative().flex_1().min_h(0).overflow_hidden()
-        .on_size_change((size, cx) => { S.viewH = size.height; cx.notify(); })
-        .on_scroll_wheel((e, cx) => { S.off = Math.max(0, Math.min(S.off + e.delta.y, S.contentH - S.viewH)); cx.notify(); })
+        .on_size_change((size, cx) => { S.viewH = unzoom(size.height); cx.notify(); })
+        .on_scroll_wheel((e, cx) => { S.off = Math.max(0, Math.min(S.off + unzoom(e.delta.y), S.contentH - S.viewH)); cx.notify(); })
         .child(content))
       .child(div().p(10).child(v_flex().rounded(14).border_1().border_color(t.border).bg(t.background)
         .child(Textarea.new(this.sideInput).w_full().px(12).py(9).border_0().bg(t.background).text_size(12.5).text_color(t.foreground))));
@@ -2958,13 +2968,14 @@ export default class Chat extends View {
       .when(expanded, el => el.border_1().border_color(hasError ? t.blocked : t.input).child(div().id("outbox-scroll").w_full()
         .h(height).flex_none().relative().overflow_hidden().border_t(1).border_color(t.border)
         .on_scroll_wheel((e, cx) => {
-          this.outboxOffset = Math.max(0, Math.min(offset - e.delta.y, (this.outboxHeight ?? height) - height));
+          this.outboxOffset = Math.max(0, Math.min(offset - unzoom(e.delta.y), (this.outboxHeight ?? height) - height));
           cx.stop_propagation(); cx.notify();
         })
         .child(v_flex().absolute().left(0).right(0).top(-offset)
           .on_size_change((size, cx) => {
-            if (Math.abs(size.height - (this.outboxHeight ?? 0)) > 0.5) {
-              this.outboxHeight = size.height; cx.notify();
+            const h = unzoom(size.height);
+            if (Math.abs(h - (this.outboxHeight ?? 0)) > 0.5) {
+              this.outboxHeight = h; cx.notify();
             }
           })
           .children(items.map((item) => {
@@ -4050,7 +4061,7 @@ export default class Chat extends View {
         .cursor_pointer().text_size(12).text_color(t.foreground)
         .hover(style=>style.text_color(t.accent)).on_click((_event,cx)=>this.openChanges(entry,cx)).child("View changes"));
     return v_flex().w_full().min_w(0).rounded(12).border(0.5).border_color(t.border).overflow_hidden()
-      .on_size_change((size,cx)=>{this.changeWidths??={};if(this.changeWidths[entry.key]!==size.width){this.changeWidths[entry.key]=size.width;cx.notify();}})
+      .on_size_change((size,cx)=>{const w=unzoom(size.width);this.changeWidths??={};if(this.changeWidths[entry.key]!==w){this.changeWidths[entry.key]=w;cx.notify();}})
       .child(heading)
       .when(entry.files.length>1,el=>el.child(v_flex().border_t(settings().dark ? 1 : 0.5).border_color(t.border)
         .children(files.map((file,index)=>{
@@ -4430,9 +4441,10 @@ export default class Chat extends View {
 
     const ticksInner = v_flex().id("prompt-rail-ticks-inner").absolute().left(0).right(0).top(-railOff).py(6).items_start()
       .on_size_change((size, cx) => {
-        if (this.railTicksCount !== prompts.length || Math.abs((this.railTicksH ?? 0) - size.height) > 0.5) {
+        const h = unzoom(size.height);
+        if (this.railTicksCount !== prompts.length || Math.abs((this.railTicksH ?? 0) - h) > 0.5) {
           this.railTicksCount = prompts.length;
-          this.railTicksH = size.height;
+          this.railTicksH = h;
           cx.notify();
         }
       })
@@ -4457,7 +4469,7 @@ export default class Chat extends View {
     const ticks = div().id("prompt-rail-wrap").absolute().left(8).top(railTop).w(26).h(railH).overflow_hidden()
       .on_scroll_wheel((e, cx) => {
         const prev = this.railTicksOff ?? 0;
-        this.railTicksOff = innerClamp(prev, e.delta.y, railContentH, railH);
+        this.railTicksOff = innerClamp(prev, unzoom(e.delta.y), railContentH, railH);
         cx.stop_propagation();
         if (this.railTicksOff !== prev) this.scheduleScrollNotify(cx);
       })
@@ -4713,15 +4725,16 @@ export default class Chat extends View {
             .when(taskFillW > 0, (bar) => bar.child(div().h(4).w(taskFillW).rounded(2).bg(taskBarColor))))
           .child(div().id("hud-tasks").relative().w_full().h(taskViewH).overflow_hidden()
             .on_scroll_wheel((e, cx) => {
-              this.hudTasksOff = hudClamp(this.hudTasksOff ?? 0, e.delta.y, taskContentH, taskViewH);
+              this.hudTasksOff = hudClamp(this.hudTasksOff ?? 0, unzoom(e.delta.y), taskContentH, taskViewH);
               cx.stop_propagation();
               cx.notify();
             })
             .child(v_flex().id("hud-tasks-inner").absolute().left(0).right(0).top(-taskOff).gap(4)
               .on_size_change((size, cx) => {
-                if (this.hudTasksCount !== tasks.items.length || Math.abs((this.hudTasksH ?? 0) - size.height) > 0.5) {
+                const h = unzoom(size.height);
+                if (this.hudTasksCount !== tasks.items.length || Math.abs((this.hudTasksH ?? 0) - h) > 0.5) {
                   this.hudTasksCount = tasks.items.length;
-                  this.hudTasksH = size.height;
+                  this.hudTasksH = h;
                   cx.notify();
                 }
               })
@@ -4776,15 +4789,16 @@ export default class Chat extends View {
         .child(div().id("hud-subagents-list").relative().w_full().h(subViewH + 10).overflow_hidden()
           .on_scroll_wheel((e, cx) => {
             const prev = this.hudSubOff ?? 0;
-            this.hudSubOff = hudClamp(prev, e.delta.y, subContentH, subViewH);
+            this.hudSubOff = hudClamp(prev, unzoom(e.delta.y), subContentH, subViewH);
             cx.stop_propagation();
             if (this.hudSubOff !== prev) this.scheduleScrollNotify(cx);
           })
           .child(v_flex().id("hud-subagents-inner").absolute().left(0).right(0).top(-subOff).px(8).py(5).gap(2)
             .on_size_change((size, cx) => {
-              if (this.hudSubCount !== subagents.length || Math.abs((this.hudSubH ?? 0) - size.height) > 0.5) {
+              const h = unzoom(size.height);
+              if (this.hudSubCount !== subagents.length || Math.abs((this.hudSubH ?? 0) - h) > 0.5) {
                 this.hudSubCount = subagents.length;
-                this.hudSubH = size.height;
+                this.hudSubH = h;
                 cx.notify();
               }
             })
@@ -4927,12 +4941,13 @@ export default class Chat extends View {
       const copyReply = copyAtChange.get(entry.key);
       return v_flex().id(`wrap-${rowKey}`).w_full().mt(mt)
         .on_size_change((size, cx) => {
+          const h = unzoom(size.height);
           this.entryHeights ??= new Map();
           const prevH = this.entryHeights.get(rowKey);
-          if (prevH === size.height) return;
-          this.entryHeights.set(rowKey, size.height);
+          if (prevH === h) return;
+          this.entryHeights.set(rowKey, h);
           if (Number.isFinite(prevH) && Number.isFinite(rowY) && rowY < scrollTopY && !this.anchorCard && !this.pendingJumpKey) {
-            this.aboveDelta = (this.aboveDelta ?? 0) + (size.height - prevH);
+            this.aboveDelta = (this.aboveDelta ?? 0) + (h - prevH);
           }
           if (this.pendingJumpKey && hasOutline && this.contentH > 0) {
             const freshOffsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
@@ -4959,13 +4974,14 @@ export default class Chat extends View {
     if (aboveCullTransition) this.suppressTopShift = true;
     const content = v_flex().id("content").absolute().left(0).right(0).top(this.contentH > 0 ? this.viewH - this.contentH + this.off : 0).pl(leftSide).pr(rightSide).py(24).gap(0)
       .on_size_change((size, cx) => {
+        const h = unzoom(size.height);
         if (this.pendingJumpKey && hasOutline) {
           this.anchorCard = false;
           this.earlier = false;
           this.grew = false;
           this.aboveDelta = 0;
           this.suppressTopShift = false;
-          this.contentH = size.height;
+          this.contentH = h;
           const freshOffsets = promptOffsets(rendered, this.entryHeights, { padTop: 24, bannerH: hasBanner ? (this.bannerH || 26) : 0 });
           const targetY = freshOffsets.get(this.pendingJumpKey);
           if (Number.isFinite(targetY)) {
@@ -4981,13 +4997,13 @@ export default class Chat extends View {
           cx.notify();
           return;
         }
-        if (size.height === this.contentH) {
+        if (h === this.contentH) {
           this.anchorCard = false;
           this.aboveDelta = 0;
           this.suppressTopShift = false;
           return;
         }
-        const totalDelta = size.height - this.contentH;
+        const totalDelta = h - this.contentH;
         const aboveDelta = this.aboveDelta ?? 0;
         const bottomDelta = totalDelta - aboveDelta;
         this.aboveDelta = 0;
@@ -5002,17 +5018,17 @@ export default class Chat extends View {
         this.anchorCard = false;
         this.earlier = false;
         this.grew = false;
-        this.contentH = size.height;
+        this.contentH = h;
         this.clamp();
         cx.notify();
       })
       .when(start > 0, (el) => el.child(h_flex().id("chat-banner-earlier").w_full().justify_center()
-        .on_size_change((size) => { this.bannerH = size.height; })
+        .on_size_change((size) => { this.bannerH = unzoom(size.height); })
         .child(div().id("earlier").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.earlier = true; this.limit += PAGE; this.cacheShown(cx); cx.notify(); })
           .child(`Show earlier (${start})`))))
       .when(start === 0 && Boolean(this.truncated), (el) => el.child(h_flex().id("chat-banner-history").w_full().justify_center()
-        .on_size_change((size) => { this.bannerH = size.height; })
+        .on_size_change((size) => { this.bannerH = unzoom(size.height); })
         .child(div().id("load-earlier-history").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
           .hover(style => style.bg(t.hover)).on_click((_e, cx) => this.loadEarlier(cx))
           .child(this.historyLoading ? "Loading earlier history…" : "Load earlier history"))))
@@ -5023,14 +5039,15 @@ export default class Chat extends View {
 
     const scroll = div().id("scroll").relative().flex_1().min_h(0).overflow_hidden()
       .on_size_change((size, cx) => {
-        if (this.viewH === size.height && this.width === size.width) return;
-        this.viewH = size.height; this.width = size.width; this.clamp(); cx.notify();
+        const h = unzoom(size.height), w = unzoom(size.width);
+        if (this.viewH === h && this.width === w) return;
+        this.viewH = h; this.width = w; this.clamp(); cx.notify();
       })
       .on_mouse_move(event => { this.chatBounds = event.bounds; })
       .on_scroll_wheel((e, cx) => {
         this.pendingJumpKey = null;
         const prev = this.off;
-        this.off += e.delta.y;
+        this.off += unzoom(e.delta.y);
         this.clamp();
         if (this.off !== prev) this.scheduleScrollNotify(cx);
       })

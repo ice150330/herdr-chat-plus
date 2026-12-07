@@ -89,10 +89,13 @@ export default class Preview extends View {
    .when(file.removed!=null,el=>el.child(div().text_size(12).text_color(t.ansi1).child(`−${file.removed}`)))
    .child(button(`collection-file-${sticky?'sticky':index}`,"File",(_event,cx)=>{cx.stop_propagation();this.update(key,{file:file.file??file.path,change:file,mode:"source"});}));
   const colors={added:t.ansi2,removed:t.ansi1,hunk:t.ansi6,header:t.muted,context:t.foreground};
-  const content=v_flex().absolute().left(0).right(0).top(-position.offset)
+  const uiZoom=()=>{try{const z=Number(settings()?.zoom);return Number.isFinite(z)&&z>0?z:1;}catch{return 1;}};
+const unzoom=v=>v/uiZoom();
+
+const content=v_flex().absolute().left(0).right(0).top(-position.offset)
    .children(files.map((file,index)=>{
     const row=v_flex().w_full().min_w(0)
-     .on_size_change((size,cx)=>{if(this.diffHeights[index]!==size.height){this.diffHeights[index]=size.height;cx.notify();}})
+     .on_size_change((size,cx)=>{const h=unzoom(size.height);if(this.diffHeights[index]!==h){this.diffHeights[index]=h;cx.notify();}})
      .child(header(file,index));
     if(!this.diffCollapsed.has(file.path))row.child(v_flex().py(12).gap(0)
      .children(diffGroups(diffLines(file)).map((group,i)=>div().px(12).w_full().min_w(0)
@@ -102,8 +105,8 @@ export default class Preview extends View {
    }))
    .child(div().h(trailing).flex_none());
   const viewport=div().id(`collection-scroll-${identity}`).relative().flex_1().min_h(0).overflow_hidden()
-   .on_size_change((size,cx)=>{if(this.diffViewport!==size.height){this.diffViewport=size.height;cx.notify();}})
-   .on_scroll_wheel((event,cx)=>{cx.stop_propagation();this.diffJump=null;const next=collectionPosition(files,this.diffHeights,this.diffOffset-event.delta.y,this.diffViewport,trailing);if(next.offset!==this.diffOffset){this.diffOffset=next.offset;cx.notify();}})
+   .on_size_change((size,cx)=>{const h=unzoom(size.height);if(this.diffViewport!==h){this.diffViewport=h;cx.notify();}})
+   .on_scroll_wheel((event,cx)=>{cx.stop_propagation();this.diffJump=null;const next=collectionPosition(files,this.diffHeights,this.diffOffset-unzoom(event.delta.y),this.diffViewport,trailing);if(next.offset!==this.diffOffset){this.diffOffset=next.offset;cx.notify();}})
    .child(content)
    .when(position.offset>position.sizes.slice(0,position.index).reduce((a,b)=>a+b,0)+1,
     el=>el.child(div().absolute().left(0).right(0).top(position.headerTop).child(header(files[position.index],position.index,true))));
@@ -122,7 +125,7 @@ export default class Preview extends View {
   const width=Math.round(picture.w*scale),height=Math.round(picture.h*scale);
   return v_flex().flex_1().min_h(0)
    .child(div().id("sidebar-image").relative().flex_1().min_h(0).overflow_hidden()
-    .on_size_change((size,cx)=>{if(size.width!==this.imageViewport?.width||size.height!==this.imageViewport?.height){this.imageViewport=size;cx.notify();}})
+    .on_size_change((size,cx)=>{const z=Number(settings()?.zoom)||1;const w=size.width/z,h=size.height/z;if(w!==this.imageViewport?.width||h!==this.imageViewport?.height){this.imageViewport={width:w,height:h};cx.notify();}})
     .child(div().absolute().left(Math.max(0,(viewport.width-width)/2)).top(Math.max(0,(viewport.height-height)/2)).w(width).h(height).cursor_pointer()
      .on_click(()=>openOverlay({mod:"chat-file",kind:"window",key:`sidebar-image-${picture.rel}`,width:900,height:680,frame:"none",
       props:{image:picture.rel,imageWidth:picture.w,imageHeight:picture.h,title:picture.title}}))

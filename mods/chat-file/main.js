@@ -292,13 +292,17 @@ export default class ChatFile extends View {
         .child(button("close-image", "×", "Close", () => closeOverlay(p.overlay))))
       .child(div().id("image-viewport").relative().flex_1().min_h(0).mx(6).mb(6).rounded(12).overflow_hidden()
         .on_size_change((size, cx) => {
-          if (size.width !== this.viewport.width || size.height !== this.viewport.height) {
-            this.viewport = size; cx.notify();
+          const z = Number(settings()?.zoom) || 1;
+          const w = size.width / z, h = size.height / z;
+          if (w !== this.viewport.width || h !== this.viewport.height) {
+            this.viewport = { width: w, height: h }; cx.notify();
           }
         })
         .on_scroll_wheel((event, cx) => {
           cx.stop_propagation();
-          this.zoomImage(scale * Math.exp(Math.max(-0.3, Math.min(0.3, event.delta.y * 0.008))), cx, event.local_position);
+          const z = Number(settings()?.zoom) || 1;
+          const pt = event.local_position ? { x: event.local_position.x / z, y: event.local_position.y / z } : null;
+          this.zoomImage(scale * Math.exp(Math.max(-0.3, Math.min(0.3, event.delta.y * 0.008))), cx, pt);
         })
         .on_mouse_down("left", (event, cx) => {
           cx.stop_propagation();
@@ -308,12 +312,14 @@ export default class ChatFile extends View {
             this.imageScale = this.imageScale === null ? 1 : null;
             this.imageOffset = { x: 0, y: 0 }; cx.notify(); return;
           }
-          this.imageDrag = { start: event.position, x: bounds.x, y: bounds.y };
+          const z = Number(settings()?.zoom) || 1;
+          this.imageDrag = { start: { x: event.position.x / z, y: event.position.y / z }, x: bounds.x, y: bounds.y };
         })
         .on_mouse_down("right", (event, cx) => {
           cx.stop_propagation();
           this.imageFocus.focus();
-          const pt = event.local_position ?? { x: this.viewport.width / 2, y: this.viewport.height / 2 };
+          const z = Number(settings()?.zoom) || 1;
+          const pt = event.local_position ? { x: event.local_position.x / z, y: event.local_position.y / z } : { x: this.viewport.width / 2, y: this.viewport.height / 2 };
           this.imageMenuAt = {
             x: Math.max(8, Math.min(this.viewport.width - 42, Math.round(pt.x))),
             y: Math.max(8, Math.min(this.viewport.height - 42, Math.round(pt.y))),
@@ -322,9 +328,10 @@ export default class ChatFile extends View {
         })
         .on_mouse_move((event, cx) => {
           if (!this.imageDrag) return;
+          const z = Number(settings()?.zoom) || 1;
           const drag = this.imageDrag;
           const moved = imageBounds(this.viewport, p.imageWidth, p.imageHeight, scale,
-            { x: drag.x + event.position.x - drag.start.x, y: drag.y + event.position.y - drag.start.y });
+            { x: drag.x + event.position.x / z - drag.start.x, y: drag.y + event.position.y / z - drag.start.y });
           this.imageOffset = { x: moved.x, y: moved.y }; cx.notify();
         })
         .on_mouse_up("left", () => { this.imageDrag = null; })

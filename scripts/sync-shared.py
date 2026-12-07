@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    project = json.loads((ROOT/'package.json').read_text())
+    project = json.loads((ROOT/'package.json').read_text(encoding='utf-8'))
     for group in project['herdr']['sharedModules']:
         source = ROOT/group['source']
         for copy in group['copies']:

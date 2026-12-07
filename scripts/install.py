@@ -11,7 +11,7 @@ import sys
 from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
-PROJECT = json.loads((ROOT/'package.json').read_text())
+PROJECT = json.loads((ROOT/'package.json').read_text(encoding='utf-8'))
 MODS = PROJECT['herdr']['mods']
 
 def files():
@@ -28,12 +28,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
 def matches(path, home):
-    if str(path) != 'layouts/chat.json':
+    # 使用 POSIX 路径比较，避免 Windows 下反斜杠导致跳过 layouts/chat.json 的结构校验
+    if path.as_posix() != 'layouts/chat.json':
         return digest(ROOT/path) == digest(home/path)
     # Herdr rewrites personal layout JSON after clicks/layout.set. Compare
     # required routing, not whitespace, preview metadata or runtime focus color.
     try:
-        tree = json.loads((home/path).read_text())
+        tree = json.loads((home/path).read_text(encoding='utf-8'))
         nodes = {}
         def walk(node):
             nodes[node.get('id')] = node
@@ -56,9 +57,15 @@ def matches(path, home):
         return False
 
 def cli():
-    candidates = [shutil.which('herdr-app'), str(Path.home()/'.local/bin/herdr-app'),
-                  '/Applications/Agents/Herdr.app/Contents/MacOS/Herdr',
-                  '/Applications/Herdr.app/Contents/MacOS/Herdr']
+    local_app_data = os.environ.get('LOCALAPPDATA')
+    candidates = [
+        shutil.which('herdr-app'),
+        shutil.which('herdr-app.exe'),
+        str(Path(local_app_data)/'Programs/herdr-app/herdr-app.exe') if local_app_data else None,
+        str(Path.home()/'.local/bin/herdr-app'),
+        '/Applications/Agents/Herdr.app/Contents/MacOS/Herdr',
+        '/Applications/Herdr.app/Contents/MacOS/Herdr',
+    ]
     return next((path for path in candidates if path and Path(path).is_file()), None)
 
 def run(command, home, check=True):
@@ -98,7 +105,7 @@ def main():
     for name in MODS:
         run([binary, 'check', str(ROOT/'mods'/name)], home)
     keyfile = home/'keys.json'
-    keys = json.loads(keyfile.read_text()) if keyfile.is_file() else {}
+    keys = json.loads(keyfile.read_text(encoding='utf-8')) if keyfile.is_file() else {}
     global_keys = keys.setdefault('global', {})
     key = 'cmd-shift-n' if sys.platform == 'darwin' else 'ctrl-shift-n'
     aliases = (key, 'secondary-shift-n')
@@ -119,7 +126,7 @@ def main():
         if keyfile.exists():
             shutil.copy2(keyfile, backup/'keys.json')
         global_keys[key] = 'mod.open:chat'
-        keyfile.write_text(json.dumps(keys, indent=2, ensure_ascii=False)+'\n')
+        keyfile.write_text(json.dumps(keys, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
     for name in MODS:
         run([binary, 'check', str(home/'mods'/name)], home)
     run([binary, 'do', 'layout.switch', json.dumps({'name':'chat'})], home)

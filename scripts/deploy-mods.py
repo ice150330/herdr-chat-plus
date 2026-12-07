@@ -63,9 +63,9 @@ def main():
     receipt = {'project': 'herdr-chat-plus', 'source': str(ROOT),
                'repository': 'https://github.com/AIPIXZ/herdr-chat-plus',
                'revision': revision.stdout.strip() if revision.returncode == 0 else None,
-               'files': {str(path): install.digest(ROOT/path) for path in mod_files()}}
+               'files': {path.as_posix(): install.digest(ROOT/path) for path in mod_files()}}
     (home/RECEIPT).parent.mkdir(parents=True, exist_ok=True)
-    (home/RECEIPT).write_text(json.dumps(receipt, indent=2)+'\n')
+    (home/RECEIPT).write_text(json.dumps(receipt, indent=2)+'\n', encoding='utf-8')
     remaining = differences(home)
     if remaining:
         raise RuntimeError('Installed mods changed during deployment: '+', '.join(map(str, remaining)))

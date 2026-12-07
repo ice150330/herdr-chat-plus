@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def validate(root=ROOT):
-    project = json.loads((root / 'package.json').read_text())
+    project = json.loads((root / 'package.json').read_text(encoding='utf-8'))
     config = project['herdr']
     errors = []
     json_files = [root/'package.json', root/'keys.json', *sorted((root/'layouts').glob('*.json')),
@@ -25,7 +25,7 @@ def validate(root=ROOT):
         json_files.append(mod/'mod.json')
     for path in json_files:
         try:
-            json.loads(path.read_text())
+            json.loads(path.read_text(encoding='utf-8'))
         except (OSError, ValueError) as error:
             errors.append('{}: {}'.format(path.relative_to(root), error))
     for group in config['sharedModules']:
@@ -37,7 +37,7 @@ def validate(root=ROOT):
     modules = [path for name in config['mods'] for path in sorted((root/'mods'/name).rglob('*.js'))]
     imports = re.compile(r'''(?:from\s+|import\s*)["'](\./[^"']+)["']''')
     for path in modules:
-        for reference in imports.findall(path.read_text()):
+        for reference in imports.findall(path.read_text(encoding='utf-8')):
             if not (path.parent/reference).is_file():
                 errors.append('Missing import: {} -> {}'.format(path.relative_to(root), reference))
     return project, modules, errors
@@ -58,8 +58,17 @@ def main():
     subprocess.run(['node', '--test', '--test-reporter=dot', *tests], cwd=ROOT, check=True)
     subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test*.py'], cwd=ROOT, check=True)
     if args.native:
-        candidate = Path.home()/'.local/bin/herdr-app'
-        binary = shutil.which('herdr-app') or (str(candidate) if candidate.is_file() else None)
+        import os
+        local_app_data = os.environ.get('LOCALAPPDATA')
+        candidates = [
+            shutil.which('herdr-app'),
+            shutil.which('herdr-app.exe'),
+            str(Path(local_app_data)/'Programs/herdr-app/herdr-app.exe') if local_app_data else None,
+            str(Path.home()/'.local/bin/herdr-app'),
+            '/Applications/Agents/Herdr.app/Contents/MacOS/Herdr',
+            '/Applications/Herdr.app/Contents/MacOS/Herdr',
+        ]
+        binary = next((p for p in candidates if p and Path(p).is_file()), None)
         if not binary:
             parser.error('Herdr App is required for --native; regular checks do not need it.')
         subprocess.run([binary, '--version'], check=True)

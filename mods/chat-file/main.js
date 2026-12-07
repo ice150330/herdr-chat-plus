@@ -82,6 +82,7 @@ export default class ChatFile extends View {
       return;
     }
     if (p.image) {
+      this.openedAt = Date.now();
       this.imageFocus = cx.focus_handle();
       this.imageFocus.focus();
       cx.bind_keys([
@@ -212,7 +213,11 @@ export default class ChatFile extends View {
       })
       .on_action("chat_image_copy", (_event, cx) => { cx.stop_propagation(); this.copyCurrentImage(cx); })
       .on_mouse_down("left", () => this.imageFocus.focus())
-      .on_mouse_down_out((_event, cx) => { cx.stop_propagation(); closeOverlay(p.overlay); })
+      .on_mouse_down_out((_event, cx) => {
+        if (Date.now() - (this.openedAt ?? 0) < 250) return;
+        cx.stop_propagation();
+        closeOverlay(p.overlay);
+      })
       .child(h_flex().h(40).px(14).gap(4).items_center().flex_none()
         .child(div().flex_1().min_w(0).truncate().text_size(13).child(p.title ?? "Image"))
         .child(button("close-image", "×", "Close", () => closeOverlay(p.overlay))))

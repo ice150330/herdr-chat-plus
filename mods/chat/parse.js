@@ -414,6 +414,20 @@ export class Transcript {
         if (!alreadyEmbedded && !images.some(image => image.path === file.path)) images.push(file);
       } else if (!files.some(existing => existing.path === file.path)) files.push(file);
     }
+    // Also detect inline local image paths pasted directly into user text
+    // (e.g. PixPin / macOS screenshots) without mutating the message text.
+    // Marked optional so non-existent example paths never render a broken box.
+    if (text && !(alreadyEmbedded && images.length > 0)) {
+      const stripped = text.replace(/```[\s\S]*?```/g, "");
+      const inlineRe = /(?:^|[\s，,、:：("'`[])((?:\/(?:Users|home|tmp|var|private|Volumes)\/[^\n"'`<>|*?，。；：、\]]+?\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic)))(?=$|[\s，,。；：、)"'`\]])/gi;
+      let m;
+      while ((m = inlineRe.exec(stripped)) !== null) {
+        const p = m[1].replace(/\\([ \\'"()&;$`!*?[\]{}<>|#~])/g, "$1");
+        if (!images.some(image => image.path === p)) {
+          images.push({ path: p, name: p.split(/[\\/]/).pop(), optional: true });
+        }
+      }
+    }
     if (!text && !images.length && !files.length) return;
     if (this.kind !== "codex") {
       this.turnId = `turn-${this.next}`;

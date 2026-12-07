@@ -44,25 +44,52 @@ APPLESCRIPT
   return r.code === 3 ? "missing" : r.code === 0;
 }
 
+// Reads file paths copied onto the clipboard (e.g. Finder Cmd+C on images,
+// PDFs, docs, or code files). Returns [] when clipboard holds no file URLs.
+export async function pasteClipboardFiles() {
+  const r = await sh(`
+    if command -v osascript >/dev/null 2>&1; then
+      osascript 2>/dev/null <<'APPLESCRIPT'
+use framework "AppKit"
+use scripting additions
+set pb to current application's NSPasteboard's generalPasteboard()
+set classes to current application's NSArray's arrayWithObject:(current application's NSURL)
+set opts to current application's NSDictionary's dictionaryWithObject:true forKey:(current application's NSPasteboardURLReadingFileURLsOnlyKey)
+set urls to pb's readObjectsForClasses:classes options:opts
+if urls is missing value then return ""
+set out to ""
+repeat with u in urls
+  set p to (u's |path|()) as text
+  if p is not "" then set out to out & p & linefeed
+end repeat
+return out
+APPLESCRIPT
+    elif [ -n "$WAYLAND_DISPLAY" ] && command -v wl-paste >/dev/null 2>&1 && wl-paste --list-types 2>/dev/null | grep -q '^text/uri-list'; then
+      wl-paste --type text/uri-list 2>/dev/null | sed -n 's|^file://||p' | python3 -c 'import sys,urllib.parse; print("\n".join(urllib.parse.unquote(l.strip()) for l in sys.stdin if l.strip()))'
+    elif command -v xclip >/dev/null 2>&1 && xclip -selection clipboard -t TARGETS -o 2>/dev/null | grep -q '^text/uri-list'; then
+      xclip -selection clipboard -t text/uri-list -o 2>/dev/null | sed -n 's|^file://||p' | python3 -c 'import sys,urllib.parse; print("\n".join(urllib.parse.unquote(l.strip()) for l in sys.stdin if l.strip()))'
+    fi`);
+  if (r.code !== 0 || !r.stdout) return [];
+  return r.stdout.split("\n").map((l) => l.replace(/\r$/, "").trim()).filter(Boolean);
+}
+
 // Saves an image on the clipboard to `path` as PNG: true, false when there's
 // none, or "missing" when this desktop has no tool to read it.
 export async function pasteImage(path) {
   const r = await sh(`
     if command -v osascript >/dev/null 2>&1; then
       osascript - "$1" >/dev/null 2>&1 <<'APPLESCRIPT'
+use framework "AppKit"
+use scripting additions
 on run argv
-  set imgData to the clipboard as «class PNGf»
-  set f to open for access (POSIX file (item 1 of argv)) with write permission
-  try
-    set eof of f to 0
-    write imgData to f
-    close access f
-  on error errMsg
-    try
-      close access f
-    end try
-    error errMsg
-  end try
+  set pb to current application's NSPasteboard's generalPasteboard()
+  set img to current application's NSImage's alloc()'s initWithPasteboard:pb
+  if img is missing value then error "no image"
+  set tiffData to img's TIFFRepresentation()
+  if tiffData is missing value then error "no tiff"
+  set rep to current application's NSBitmapImageRep's imageRepWithData:tiffData
+  set pngData to rep's representationUsingType:(current application's NSPNGFileType) |properties|:(missing value)
+  pngData's writeToFile:(item 1 of argv) atomically:true
 end run
 APPLESCRIPT
     elif command -v wl-paste >/dev/null 2>&1 && wl-paste --list-types 2>/dev/null | grep -q '^image/png'; then wl-paste --type image/png > "$1"

@@ -26,7 +26,7 @@ import { emojify, emojiMatches } from "./emoji.js";
 import { parsePrompt, choose, toggleChoice, menuAtBottom, matchOptionIndex } from "./prompt.js";
 import { loadCommands, matchCommands } from "./commands.js";
 import { askSide, sessionOf, control, listSessions, listAgySessions, askCodexSide, codexCalls } from "./sdk.js";
-import { copyText, pasteImage, pickFiles, imageSize } from "./platform.js";
+import { copyText, pasteImage, pasteClipboardFiles, pickFiles, imageSize } from "./platform.js";
 import { live, liveSnapshot } from "./stream.js";
 import { CodexHandoff } from "./handoff.js";
 import { HandoffTracer } from "./trace.js";
@@ -50,10 +50,43 @@ const ASK_FIRST = "Answer the question above first.";
 
 const CACHE = "data/chat";
 const PAGE = 60;
+const COL_MAX_W = 980;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic)$/i;
 const AGENTS = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
 const REPLY_PARTS_CACHE = new WeakMap();
+
+function formatFileBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fileBadgeInfo(name, isDir, t) {
+  if (isDir) return { tag: "DIR", kind: "Folder", color: t.working ?? t.accent ?? "#e5c07b" };
+  const base = String(name ?? "");
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 && dot < base.length - 1 ? base.slice(dot + 1).toLowerCase() : "";
+  if (ext === "pdf") return { tag: "PDF", kind: "PDF", color: t.ansi1 ?? "#e06c75" };
+  if (/^(docx?|rtf|pages|odt)$/.test(ext)) return { tag: ext.slice(0, 4).toUpperCase(), kind: "Document", color: t.accent ?? "#61afef" };
+  if (/^(xlsx?|csv|tsv|numbers|ods)$/.test(ext)) return { tag: ext.slice(0, 4).toUpperCase(), kind: "Spreadsheet", color: t.done ?? "#98c379" };
+  if (/^(pptx?|key|odp)$/.test(ext)) return { tag: ext.slice(0, 4).toUpperCase(), kind: "Slides", color: t.blocked ?? "#d19a66" };
+  if (/^(md|markdown|mdx|txt|log)$/.test(ext)) return { tag: ext === "markdown" ? "MD" : ext.toUpperCase(), kind: "Text", color: t.ansi6 ?? "#56b6c2" };
+  if (/^(js|mjs|cjs|jsx|ts|tsx|py|rs|go|java|kt|kts|swift|c|cc|cpp|h|hpp|rb|php|cs|dart|lua|zig|html|css|scss|less|vue|svelte|sql|sh|zsh|bash|fish)$/.test(ext)) {
+    return { tag: ext.slice(0, 4).toUpperCase(), kind: "Code", color: t.ansi5 ?? t.accent ?? "#c678dd" };
+  }
+  if (/^(json|yaml|yml|toml|xml|ini|env|conf|cfg|gradle|properties)$/.test(ext)) {
+    return { tag: ext.slice(0, 4).toUpperCase(), kind: "Config", color: t.ansi6 ?? t.accent ?? "#56b6c2" };
+  }
+  if (/^(zip|tar|gz|tgz|bz2|xz|7z|rar|dmg|apk|jar)$/.test(ext)) {
+    return { tag: ext.slice(0, 4).toUpperCase(), kind: "Archive", color: t.working ?? "#e5c07b" };
+  }
+  if (/^(svg|png|jpe?g|gif|webp|bmp|tiff?|heic|ico)$/.test(ext)) {
+    return { tag: ext.slice(0, 4).toUpperCase(), kind: "Image", color: t.accent ?? "#61afef" };
+  }
+  return { tag: ext ? ext.slice(0, 4).toUpperCase() : "FILE", kind: "File", color: t.muted ?? "#9da5b4" };
+}
 const DIFF_GROUPS_CACHE = new WeakMap();
 const CHANGE_OVERVIEW_CACHE = new WeakMap();
 const MD_TABLE_CACHE = new Map();
@@ -1267,7 +1300,7 @@ export default class Chat extends View {
     const e = this.mentionMenu();
     const ROWS = 8;
     const start = Math.max(0, Math.min(e.sel - Math.floor(ROWS / 2), e.items.length - ROWS));
-    return h_flex().w_full().max_w(900).child(v_flex().id("mention-menu").w(520).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
+    return h_flex().w_full().max_w(COL_MAX_W).child(v_flex().id("mention-menu").w(520).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
       .child(div().px(10).pt(4).pb(4).text_size(11).font_semibold().text_color(t.dim).child(e.loading && !e.items.length ? "Looking for files…" : e.query ? `Files matching "${e.query}"` : "Files in this project"))
       .children(e.items.slice(start, start + ROWS).map((p, n) => {
         const i = start + n, dir = p.endsWith("/");
@@ -1288,7 +1321,7 @@ export default class Chat extends View {
     const e = this.emojiMenu();
     const ROWS = 8;
     const start = Math.max(0, Math.min(e.sel - Math.floor(ROWS / 2), e.items.length - ROWS));
-    return h_flex().w_full().max_w(900).child(v_flex().id("emoji-menu").w(380).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
+    return h_flex().w_full().max_w(COL_MAX_W).child(v_flex().id("emoji-menu").w(380).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
       .child(div().px(10).pt(4).pb(4).text_size(11).font_semibold().text_color(t.dim).child(`Emoji matching ":${e.query}"`))
       .children(e.items.slice(start, start + ROWS).map((x, n) => {
         const i = start + n;
@@ -1924,7 +1957,7 @@ export default class Chat extends View {
     const shown = lines.slice(top, end).filter((l, i, a) => l.trim() || (i > 0 && a[i - 1].trim()));
     const q = P.q;
     const hasCustom = Boolean(q?.options?.some((o) => /^(?:type something|other)\b/i.test(o)));
-    return h_flex().w_full().justify_center().child(v_flex().id("term-panel").w_full().max_w(900).p(12).gap(10).rounded(14)
+    return h_flex().w_full().justify_center().child(v_flex().id("term-panel").w_full().max_w(COL_MAX_W).p(12).gap(10).rounded(14)
       .border_1().border_color(t.accent).bg(t.popover).shadow_md()
       .child(h_flex().gap(8).items_center()
         .child(svg("mods/chat/icons/terminal.svg").size(14).text_color(t.dim))
@@ -2041,8 +2074,13 @@ export default class Chat extends View {
     this.pumpOutbox(cx);
     const visible = this.chatVisible();
     if (!visible) {
+      this.wasVisible = false;
       this.attention?.update(term, { visible: false }, () => {});
       return;
+    }
+    if (!this.wasVisible) {
+      this.wasVisible = true;
+      if (this.t?.entries?.length) this.cacheShown(cx);
     }
     this.attention ??= new ChatAttention();
     const identitySource = `${this.term}:${term?.foreground?.pid}`;
@@ -2600,7 +2638,7 @@ export default class Chat extends View {
     const items = this.outbox.failedItems;
     if (!items.length) return null;
     const context = this.queueContext();
-    return h_flex().w_full().justify_center().child(v_flex().w_full().max_w(900).gap(6)
+    return h_flex().w_full().justify_center().child(v_flex().w_full().max_w(COL_MAX_W).gap(6)
       .children(items.map(item => v_flex().id(`failed-send-${item.id}`).w_full().gap(5).px(12).py(9)
         .rounded(10).border_1().border_color(t.blocked).bg(t.background)
         .child(h_flex().gap(8).items_center()
@@ -2775,7 +2813,7 @@ export default class Chat extends View {
       .child(headerLabel)
       .child(div().text_size(11).child(expanded ? "▴" : "▾"));
     if (inline && !expanded) return toggle.flex_none();
-    return h_flex().w_full().justify_center().child(v_flex().id("outbox").w_full().max_w(900)
+    return h_flex().w_full().justify_center().child(v_flex().id("outbox").w_full().max_w(COL_MAX_W)
       .rounded(18).overflow_hidden()
       .child(toggle.w_full())
       .when(expanded, el => el.border_1().border_color(hasError ? t.blocked : t.input).child(div().id("outbox-scroll").w_full()
@@ -2972,7 +3010,15 @@ export default class Chat extends View {
   cacheShown(cx) {
     const { start, ents } = this.shown();
     for (const e of ents.slice(start)) {
-      for (const img of [...(e.images ?? []), ...(e.items ?? []).flatMap((i) => i.images)]) this.cache(img, cx);
+      const imgs = [
+        ...(e.images ?? []),
+        ...(e.items ?? []).flatMap((i) => i.images ?? []),
+        ...(e.steps ?? []).flatMap((s) => [
+          ...(s.images ?? []),
+          ...(s.items ?? []).flatMap((i) => i.images ?? []),
+        ]),
+      ];
+      for (const img of imgs) this.cache(img, cx);
     }
   }
 
@@ -2982,17 +3028,25 @@ export default class Chat extends View {
     this.images[img.ref] = "pending";
     cx.spawn(async (cx) => {
       try {
+        const cacheDir = `${appHome()}/${CACHE}`;
+        await fs.mkdir(cacheDir, { recursive: true }).catch(() => {});
         const base = (img.path ?? "").split(/[\\/]/).pop() ?? "";
         const ext = img.ext ?? (base.includes(".") ? base.split(".").pop().toLowerCase() : "png");
-        const rel = `${CACHE}/${img.ref}.${ext}`, abs = `${appHome()}/${rel}`;
-        if (img.data) await fs.writeFile(abs, Buffer.from(img.data, "base64"));
-        else if (on) {
+        let rel = `${CACHE}/${img.ref}.${ext}`, abs = `${appHome()}/${rel}`;
+        if (img.data) {
+          await fs.writeFile(abs, Buffer.from(img.data, "base64"));
+        } else if (!on && img.path && img.path.startsWith(`${cacheDir}/`)) {
+          abs = img.path;
+          rel = img.path.slice(appHome().length + 1);
+        } else if (on) {
           const result = await exec("sh", ["-c", 'base64 < "$1"', "sh", img.path], { on });
           if (result.code !== 0) throw new Error("copy failed");
           await fs.writeFile(abs, Buffer.from(result.stdout, "base64"));
-        } else if ((await exec("cp", [img.path, abs])).code !== 0) throw new Error("copy failed");
-        const { w, h } = (await imageSize(abs)) ?? { w: 320, h: 240 };
-        this.images[img.ref] = { rel, abs, w, h };
+        } else if ((await exec("cp", [img.path, abs])).code !== 0) {
+          throw new Error("copy failed");
+        }
+        const { w, h } = (await imageSize(abs)) ?? { w: 640, h: 480 };
+        this.images[img.ref] = { rel, abs, w, h, name: img.name || base || "Image" };
       } catch {
         this.images[img.ref] = "failed";
       }
@@ -3277,12 +3331,24 @@ export default class Chat extends View {
   addFiles(paths, cx) {
     this.input.focus();
     cx.spawn(async (cx) => {
+      await fs.mkdir(`${appHome()}/${CACHE}/files`, { recursive: true }).catch(() => {});
       for (const src of paths) {
-        const name = src.split("/").pop();
+        const cleanSrc = String(src ?? "").replace(/\/+$/, "");
+        if (!cleanSrc) continue;
+        const name = cleanSrc.split(/[\\/]/).pop() || "file";
         const path = `${appHome()}/${CACHE}/files/${Date.now()}-${name}`;
-        await fs.mkdir(`${appHome()}/${CACHE}/files`, { recursive: true }).catch(() => {});
-        if ((await exec("cp", ["-R", src, path])).code !== 0) { this.error = `Couldn't attach ${name}`; continue; }
-        const a = { path, name, image: IMAGE_EXT.test(name) ? { path } : null };
+        if ((await exec("cp", ["-R", cleanSrc, path])).code !== 0) { this.error = `Couldn't attach ${name}`; continue; }
+        let bytes = null, isDir = false;
+        const meta = await exec("sh", ["-c", 'if [ -d "$1" ]; then printf "dir"; elif [ -f "$1" ]; then printf "file %s" "$(wc -c < "$1" | tr -d " ")"; fi', "sh", path]).catch(() => null);
+        if (meta?.code === 0 && meta.stdout) {
+          const out = meta.stdout.trim();
+          if (out === "dir") isDir = true;
+          else if (out.startsWith("file ")) {
+            const n = Number(out.slice(5));
+            if (Number.isFinite(n)) bytes = n;
+          }
+        }
+        const a = { path, name, bytes, isDir, image: !isDir && IMAGE_EXT.test(name) ? { path, name } : null };
         if (a.image) this.cache(a.image, cx, null);
         this.attach.push(a);
       }
@@ -3290,9 +3356,15 @@ export default class Chat extends View {
     });
   }
 
-  // A pasted screenshot: save the clipboard image and attach it.
+  // A pasted screenshot or Finder-copied file(s): attach them directly.
   pasteImage(cx) {
     cx.spawn(async (cx) => {
+      const files = typeof pasteClipboardFiles === "function" ? await pasteClipboardFiles().catch(() => []) : [];
+      if (files.length > 0) {
+        this.addFiles(files, cx);
+        return;
+      }
+      await fs.mkdir(`${appHome()}/${CACHE}`, { recursive: true }).catch(() => {});
       const path = `${appHome()}/${CACHE}/paste-${Date.now()}.png`;
       const got = await pasteImage(path);
       if (got === "missing") notify({ title: "Can't paste images here", body: "Install wl-clipboard (or xclip), or drop the image on the chat", level: "warning", timeout: 5000 });
@@ -3318,25 +3390,45 @@ export default class Chat extends View {
       .hover((s) => s.opacity(0.85)).on_click(action).child(text);
   }
 
-  img(ref, t, maxW = 540, maxH = 390) {
-    const c = this.images[ref];
+  img(ref, t, maxW = 540, maxH = 390, optional = false) {
+    const c = ref ? this.images[ref] : null;
     if (!c || typeof c === "string") {
-      return div().w(120).h(80).rounded(8).bg(t.raised).flex().items_center().justify_center()
+      if (optional && (!c || c === "failed")) return null;
+      return div().w(Math.min(120, maxW)).h(Math.min(80, maxH)).rounded(10).bg(t.raised).border_1().border_color(t.border)
+        .flex().items_center().justify_center()
         .text_size(11).text_color(t.dim).child(c === "failed" ? "image" : "…");
     }
     const k = Math.min(1, maxW / c.w, maxH / c.h);
-    const width = Math.round(c.w * k), height = Math.round(c.h * k);
-    return div().id(`img-${ref}`).w(width + 2).h(height + 2).flex_none().cursor_pointer().rounded(8).overflow_hidden().border_1().border_color(t.border)
-      .on_click(() => openOverlay({ mod: "chat-file", kind: "window",
-        key: `chat-image-${ref}`, width: 900, height: 680, frame: "none",
-        props: { image: c.rel, imagePath: c.abs, imageWidth: c.w, imageHeight: c.h, title: c.abs.split("/").pop() } }))
+    const width = Math.max(36, Math.round(c.w * k)), height = Math.max(36, Math.round(c.h * k));
+    return div().id(`img-${ref}`).w(width + 2).h(height + 2).flex_none().cursor_pointer().rounded(10).overflow_hidden()
+      .border_1().border_color(t.border).bg(t.surface)
+      .hover((s) => s.border_color(t.accent))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({
+          mod: "chat-file",
+          kind: "window",
+          key: `chat-image-${ref}`,
+          width: 900,
+          height: 680,
+          frame: "none",
+          props: {
+            image: c.rel,
+            imagePath: c.abs,
+            imageWidth: c.w,
+            imageHeight: c.h,
+            title: c.name || c.abs.split("/").pop(),
+          },
+        });
+      })
       .on_mouse_down("right", (e, cx) => {
         cx.stop_propagation();
         const at = e?.position ? { x: Math.round(e.position.x), y: Math.round(e.position.y) } : undefined;
         openOverlay({ mod: "chat-file", kind: "popup", width: 46, height: 46, frame: "none", at,
           props: { imageMenu: true, image: c.rel, imagePath: c.abs } });
       })
-      .child(image(c.rel).w(width).h(height).rounded(7));
+      .child(image(c.rel).w(width).h(height).rounded(9));
   }
 
   openFilePreview(url, cx, change = null, changes = null, collapseOthers = false) {
@@ -3380,12 +3472,36 @@ export default class Chat extends View {
       : raw(`${id}-${index}`, part.md)));
   }
 
+  fileAttachmentCard(file, t, opts = {}) {
+    const info = fileBadgeInfo(file.name, Boolean(file.isDir), t);
+    const sizeText = formatFileBytes(file.bytes);
+    const subtitle = [info.kind, sizeText].filter(Boolean).join(" · ");
+    const maxW = opts.maxW ?? 220;
+    const card = h_flex().max_w(maxW).min_w(136).h(54).px(10).py(8).gap(9).items_center().rounded(10)
+      .bg(t.surface).border_1().border_color(t.border)
+      .when(Boolean(file.path), (el) => el.tooltip(file.path))
+      .when(Boolean(opts.clickable && file.path && !file.isDir), (el) => el.cursor_pointer()
+        .hover((s) => s.border_color(t.accent).bg(t.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); this.openFilePreview(file.path, cx); }))
+      .child(div().w(34).h(34).flex_none().rounded(8).bg(t.raised).border_1().border_color(t.border)
+        .flex().items_center().justify_center().text_size(10).font_semibold().text_color(info.color)
+        .child(info.tag))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().truncate().text_size(12).font_medium().text_color(t.foreground).child(file.name))
+        .child(div().truncate().text_size(10.5).text_color(t.dim).child(subtitle)));
+    if (opts.id) card.id(opts.id);
+    return card;
+  }
+
   attachmentPreview(attachment, index, t) {
+    const preview = attachment.image
+      ? this.img(attachment.image.ref, t, 92, 64)
+      : this.fileAttachmentCard(attachment, t, { id: `att-file-${index}`, maxW: 220 });
     return div().relative()
-      .child(attachment.image ? this.img(attachment.image.ref, t, 144, 108)
-        : div().px(10).py(8).rounded(8).bg(t.raised).text_size(11.5).child(attachment.name))
+      .child(preview)
       .child(div().id(`rm-${index}`).absolute().top(-6).right(-6).size(18).rounded_full().flex().items_center().justify_center()
-        .bg(t.foreground).text_color(t.background).text_size(11).cursor_pointer().hover(style => style.opacity(0.8))
+        .bg(t.foreground).text_color(t.background).text_size(11).cursor_pointer().hover(style => style.opacity(0.85))
         .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
         .on_click((_event, cx) => {
           cx.stop_propagation();
@@ -3402,21 +3518,19 @@ export default class Chat extends View {
     if (e.kind === "changes") return this.changeBlock(e, t);
     if (e.kind === "user") {
       // Let actual text layout size the bubble, capped by the panel width.
-      const side = Math.max(18, Math.round((this.width - 900) / 2) + 16);
+      const side = Math.max(18, Math.round((this.width - COL_MAX_W) / 2));
       const innerW = this.contentInnerW ?? Math.max(200, this.width - 2 * side);
       const max = Math.max(120, Math.floor(innerW * 0.70));
       // Subtle always-present Copy/Edit row with pure GPUI hover styling (zero JS redraw on mouseover).
+      const renderedImages = (e.images ?? [])
+        .map((i) => this.img(i.ref, t, Math.min(220, max), 150, Boolean(i.optional)))
+        .filter(Boolean);
       return v_flex().id(`row-${e.key}`).w_full().items_end().gap(4)
         .when(Boolean(e.from), (el) => el.child(div().text_size(11).text_color(t.dim).child(`hc · ${e.from}`)))
-        .when(e.images.length > 0, el => el.child(h_flex().max_w(max).flex_wrap().justify_end().gap(6)
-          .children(e.images.map(i => this.img(i.ref, t, Math.min(160, max), 112)))))
+        .when(renderedImages.length > 0, el => el.child(h_flex().max_w(max).flex_wrap().justify_end().gap(6)
+          .children(renderedImages)))
         .when(Boolean(e.files?.length), el => el.child(h_flex().max_w(max).flex_wrap().justify_end().gap(6)
-          .children(e.files.map(file => h_flex().max_w(max).min_w(0).gap(8).px(12).py(8).rounded(8).bg(t.raised).tooltip(file.path)
-            .child(svg("mods/chat/icons/attachment.svg").size(16).flex_none().text_color(t.muted))
-            .child(v_flex().min_w(0).gap(2)
-              .child(div().truncate().text_size(12).child(file.name))
-              .when(Number.isFinite(file.bytes), el => el.child(div().text_size(10.5).text_color(t.dim)
-                .child(file.bytes < 1024 ? `${file.bytes} B` : `${Math.round(file.bytes / 1024)} KB`))))))))
+          .children(e.files.map((file, fi) => this.fileAttachmentCard(file, t, { id: `ufile-${e.key}-${fi}`, maxW: Math.min(260, max), clickable: true })))))
         .when(Boolean(e.text), el => el.child(v_flex().w_auto().max_w(max).min_w(0).flex_none().px(14).py(10).rounded(14).bg(settings().dark ? "#2f3b4c" : "#e6effa").text_size(14).line_height("22px")
           .child(this.markdown(e.key, emojify(e.text)))))
         .child(h_flex().h(24).gap(4).when(Boolean(e.text), (el) => el
@@ -3531,6 +3645,7 @@ export default class Chat extends View {
   toggleCard(key, cx, open = this.open.has(key)) {
     open ? this.open.delete(key) : this.open.add(key);
     this.anchorCard = true;
+    if (!open && this.t?.entries?.length) this.cacheShown?.(cx);
     cx.notify();
   }
 
@@ -3704,7 +3819,7 @@ export default class Chat extends View {
   changeHover(id, trigger, file, entryKey, t) {
     if (sidebarVisible(layout())) return trigger;
     this.diffHoverGeometry ??= {};
-    const side = Math.max(18, Math.round((this.width - 900) / 2) + 16);
+    const side = Math.max(18, Math.round((this.width - COL_MAX_W) / 2));
     const width = this.changeWidths?.[entryKey] ?? Math.max(200, this.width - 2 * side);
     const geometry = this.diffHoverGeometry[id] ?? {anchor:"top_left", width:width-24, height:320};
     trigger
@@ -4600,15 +4715,19 @@ export default class Chat extends View {
     const hudState = typeof this.hudLayoutState === "function"
       ? this.hudLayoutState()
       : { canShow: false, sidebarOpen: false, collapsed: true, expanded: false };
-    // The conversation sits in a centered column as wide as the message card,
-    // reserving space on the right whenever the HUD card is expanded.
-    const side = Math.max(18, Math.round((this.width - 900) / 2) + 16);
-    let leftSide = hasRail ? Math.max(side, 38) : side;
-    let rightSide = side;
-    if (hudState.expanded && rightSide < 280) {
-      rightSide = 280;
-      leftSide = Math.max(hasRail ? 38 : 18, Math.round((this.width - rightSide - 900) / 2));
+    // Center the conversation column overall in the pane; when the right HUD is
+    // expanded on narrower panes, reserve only the exact HUD width on the right
+    // instead of adding extra dead space on top of it.
+    const leftMin = hasRail ? 40 : 18;
+    const rightMin = hudState.expanded ? 280 : 18;
+    const centered = Math.max(18, Math.round((this.width - COL_MAX_W) / 2));
+    let leftSide = Math.max(leftMin, centered);
+    let rightSide = Math.max(rightMin, centered);
+    if (hudState.expanded && centered < rightMin) {
+      rightSide = rightMin;
+      leftSide = Math.max(leftMin, Math.min(centered, this.width - rightSide - COL_MAX_W));
     }
+    this.layoutInsets = { leftSide, rightSide };
     this.contentInnerW = Math.max(200, this.width - leftSide - rightSide);
     if (this.measuredInnerW != null && Math.abs(this.measuredInnerW - this.contentInnerW) > 2) {
       this.entryHeights?.clear?.();
@@ -5119,7 +5238,7 @@ export default class Chat extends View {
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((event, cx) => { cx.stop_propagation(); action(event, cx); }).child(text);
     const focusComposer = (_event, cx) => { cx.stop_propagation(); this.input.focus(); cx.notify(); };
-    const card = v_flex().id("composer-card").w_full().max_w(900).rounded(18).border(0.5).border_color(settings().dark || this.inputFocused ? t.input : t.border)
+    const card = v_flex().id("composer-card").w_full().max_w(COL_MAX_W).rounded(18).border(0.5).border_color(settings().dark || this.inputFocused ? t.input : t.border)
       .on_click(focusComposer)
       .bg(settings().dark ? t.background : "#00000000").when(settings().dark, el => el.shadow_sm())
       .when(this.attach.length > 0, (el) => el.child(h_flex().px(12).pt(12).gap(8).flex_wrap()
@@ -5154,20 +5273,22 @@ export default class Chat extends View {
           .when(!working || stop || this.dialog, el => el.tooltip(stop ? "Stop" : this.dialog ? "Start" : "Send"))
           .on_click((_e, cx) => { cx.stop_propagation(); return stop ? hc(["interrupt", this.term]) : this.send(cx); })
           .child(stop ? div().size(12).flex_none().rounded(2).bg(t.accent_foreground) : "↑")));
-    return v_flex().flex_none().bg(t.background).rounded_b(9).overflow_hidden().px(16).pb(14).gap(8)
+    const footL = !this.dialog && this.layoutInsets ? this.layoutInsets.leftSide : 16;
+    const footR = !this.dialog && this.layoutInsets ? this.layoutInsets.rightSide : 16;
+    return v_flex().flex_none().bg(t.background).rounded_b(9).overflow_hidden().pl(footL).pr(footR).pb(14).gap(8)
       .when(Boolean(this.t?.issue?.usage), el => el.child(h_flex().w_full().justify_center().child(
-        h_flex().w_full().max_w(900).px(10).py(8).gap(8).items_center().rounded(8).border_1().border_color(t.blocked)
+        h_flex().w_full().max_w(COL_MAX_W).px(10).py(8).gap(8).items_center().rounded(8).border_1().border_color(t.blocked)
           .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked)
             .tooltip(this.t.issue.message).child("Usage limit reached · queued messages are paused"))
           .child(this.button("usage-terminal", "Show TUI", (_e, cx) => this.showTerminal(cx), t)))))
-      .when(showWorkingRow, (el) => el.child(h_flex().w_full().justify_center().child(h_flex().w_full().max_w(900).px(6).gap(8).items_center().text_size(12).text_color(waitingReply ? t.blocked : t.muted)
+      .when(showWorkingRow, (el) => el.child(h_flex().w_full().justify_center().child(h_flex().w_full().max_w(COL_MAX_W).px(6).gap(8).items_center().text_size(12).text_color(waitingReply ? t.blocked : t.muted)
         .child(div().flex_none().text_color(t.working).frames(SPINNER, 90))
         .child(div().flex_1().min_w(0).truncate().child(workingText))
         .when(inlineQueue, row => row.child(this.outboxView(t, true))))))
       .when((status === "blocked" || Boolean(this.idleAsk)) && Boolean(this.t), (el) => el.child(h_flex().w_full().justify_center()
-        .child(div().w_full().max_w(900).child(this.promptBox("The agent is asking:", t)))))
+        .child(div().w_full().max_w(COL_MAX_W).child(this.promptBox("The agent is asking:", t)))))
       .when(Boolean(this.error), (el) => el.child(h_flex().w_full().justify_center()
-        .child(h_flex().w_full().max_w(900).px(6).gap(8).items_center()
+        .child(h_flex().w_full().max_w(COL_MAX_W).px(6).gap(8).items_center()
           .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.blocked).child(this.error))
           .when(!this.t?.entries?.length && Boolean(this.file), (row) => row.child(this.button("reload-log", "Reload", (_e, cx) => {
             this.error = null;
@@ -5248,7 +5369,7 @@ export default class Chat extends View {
       .when(!nav || Boolean(this.menuSub), (el) => el.child(h_flex().px(10).pt(6).pb(2).gap(12).text_size(11).text_color(t.dim)
         .child(div().flex_1().child(pickable.length > MAX + 1 ? `${sel + 1} of ${pickable.length}` : ""))
         .child(nav ? "↑↓ choose · ← back · Enter pick · Esc close" : "↑↓ choose · Tab or Enter pick · Esc close")));
-    return h_flex().w_full().max_w(900).child(card);
+    return h_flex().w_full().max_w(COL_MAX_W).child(card);
   }
 
 

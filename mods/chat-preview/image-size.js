@@ -3,7 +3,7 @@ import { exec } from "herdr";
 // An image's pixel size from its header (PNG, JPEG, GIF, WebP), with nothing
 // to install: { w, h }, or null.
 const SIZE = `
-import struct, sys
+import re, struct, subprocess, sys
 try: b = open(sys.argv[1], "rb").read(262144)
 except OSError: sys.exit(1)
 def out(w, h): print(w, h); sys.exit(0)
@@ -21,6 +21,13 @@ if b[:2] == b"\\xff\\xd8":
         m = b[i + 1]
         if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC): h, w = struct.unpack(">HH", b[i + 5:i + 9]); out(w, h)
         i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
+try:
+    s = subprocess.check_output(["sips", "-g", "pixelWidth", "-g", "pixelHeight", sys.argv[1]], stderr=subprocess.DEVNULL, text=True)
+    mw = re.search(r"pixelWidth:\\s*(\\d+)", s)
+    mh = re.search(r"pixelHeight:\\s*(\\d+)", s)
+    if mw and mh: out(int(mw.group(1)), int(mh.group(1)))
+except Exception:
+    pass
 sys.exit(1)
 `;
 

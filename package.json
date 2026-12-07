@@ -81,6 +81,12 @@
         "copies": [
           "mods/chat-preview/image-size.js"
         ]
+      },
+      {
+        "source": "mods/chat/diagram.js",
+        "copies": [
+          "mods/chat-file/diagram.js"
+        ]
       }
     ]
   },

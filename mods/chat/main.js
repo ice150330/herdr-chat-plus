@@ -44,6 +44,7 @@ import { Outbox, outboxScope } from "./outbox.js";
 import { herdr, chatTab, away, hide, show, switchView } from "./backstage.js";
 import { promptItems, promptOffsets, jumpOffset, activePromptKey, rowMargin, rowKeyOf, allMeasuredUpTo, clampInnerScroll, isRowInViewport } from "./outline.js";
 import { extractTasks, summarizeSessionChanges, formatTokens, projectSummary, parseQuotaFromScreen, quotaSummary, extractSubagents } from "./progress.js";
+import { parseDiagram } from "./diagram.js";
 
 const ASK_FIRST = "Answer the question above first.";
 
@@ -908,32 +909,130 @@ export default class Chat extends View {
       if (p.md != null) return div().w_full().child(this.markdown(`${e.key}-${n}`, p.md));
       if (p.table) return this.markdownTable(`${e.key}-${n}`, p.table, t);
       const id = `${e.key}-${n}`;
+      const diag = typeof parseDiagram === "function" ? parseDiagram(p.code, p.lang) : null;
+      if (diag) return this.diagramCard(id, p.code, diag, t);
       const done = this.copied === id;
       const con = SHELL_LANGS.has(p.lang.toLowerCase()) ? this.shellPane() : null;
       const conName = con && ((con.program?.shell && con.program.name) || con.title || con.terminal);
-      const btn = (name, icon, tip, action) => div().id(`${name}-${id}`).size(26).flex().items_center().justify_center().rounded(6)
-        .cursor_pointer().bg(t.background).border_1().border_color(t.border).text_color(t.muted)
+      const btn = (name, icon, tip, action, activeColor = null) => div().id(`${name}-${id}`).size(24).flex().items_center().justify_center().rounded(6)
+        .cursor_pointer().bg(t.background).border(0.5).border_color(t.border).text_color(activeColor ?? t.muted)
         .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action)
-        .child(svg(`mods/chat/icons/${icon}.svg`).size(13));
-      return div().w_full().relative()
-        .child(this.markdown(id, `${p.fence}\n${p.code}\n${p.fence}`))
-        .child(h_flex().absolute().top(5).right(6).gap(4).items_center().px(6).py(2).rounded(6).bg(t.popover).border(0.5).border_color(t.border)
-          .when(Boolean(p.lang), (el) => el.child(div().pr(4).text_size(11).text_color(t.dim).child(p.lang)))
-          .child(btn("copy", done ? "check" : "copy", done ? "Copied" : "Copy", (_e, cx) => this.copyOut(p.code, id, cx)))
+        .child(svg(`mods/chat/icons/${icon}.svg`).size(12.5));
+      return v_flex().id(`code-card-${id}`).w_full().min_w(0).rounded(10).overflow_hidden()
+        .border_1().border_color(t.border).bg(t.surface)
+        .child(h_flex().w_full().h(32).px(12).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.muted).child(p.lang || "code"))
+          .child(btn("copy", done ? "check" : "copy", done ? "Copied" : "Copy", (_e, cx) => this.copyOut(p.code, id, cx), done ? t.done : null))
           .child(con
-            ? btn("play", this.ran === id ? "check" : "play", this.ran === id ? `Sent to ${conName}` : `Run in ${conName} (${con.terminal})`, (_e, cx) => this.runInConsole(con, p.code, id, cx))
+            ? btn("play", this.ran === id ? "check" : "play", this.ran === id ? `Sent to ${conName}` : `Run in ${conName} (${con.terminal})`, (_e, cx) => this.runInConsole(con, p.code, id, cx), this.ran === id ? t.done : null)
             : btn("play", "play", "Put in the message box", (_e, cx) => {
               this.input.set_value("");
               this.input.replace(p.code);
               this.input.focus();
               cx.notify();
-            })));
+            })))
+        .child(div().w_full().min_w(0)
+          .child(this.markdown(id, `${p.fence}${p.lang}\n${p.code}\n${p.fence}`)));
     }));
   }
 
   markdownTable(id, table, t) {
     return renderTable(id, table, t, settings().dark, (key, text) => this.markdown(key, text));
+  }
+
+  diagramCard(id, code, diag, t) {
+    const rawKey = `diag-raw-${id}`;
+    const showRaw = this.open?.has?.(rawKey);
+    const done = this.copied === id;
+    const mono = settings().font_family;
+    const dark = Boolean(settings().dark);
+    const fontSize = diag.maxCols > 86 ? 11.5 : 12.5;
+    const cellW = Math.max(6, Math.round(fontSize * 0.62));
+    const lineH = Math.round(fontSize * 1.44);
+    const midX = Math.floor(cellW / 2);
+    const midY = Math.floor(lineH / 2);
+    const canvasW = Math.max(120, (diag.maxCols + 1) * cellW);
+    const colors = {
+      arrow: t.accent ?? "#61afef",
+      box: dark ? "#64748b" : "#94a3b8",
+      badge: t.ansi6 ?? t.working ?? t.accent ?? "#56b6c2",
+      note: t.muted ?? "#9da5b4",
+      text: t.foreground ?? "#d7dae0",
+    };
+    const chip = (cid, label, tip, action, active = false) => div().id(cid).px(7).h(22).rounded(5)
+      .flex().items_center().justify_center().cursor_pointer().text_size(11)
+      .bg(active ? t.selected : t.background).border(0.5).border_color(active ? t.accent : t.border)
+      .text_color(active ? t.accent : t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(action)
+      .child(label);
+    const copyBtn = div().id(`copy-${id}`).size(22).flex().items_center().justify_center().rounded(5)
+      .cursor_pointer().bg(t.background).border(0.5).border_color(t.border)
+      .text_color(done ? t.done : t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(done ? "Copied" : "Copy diagram")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => this.copyOut(code, id, cx))
+      .child(svg(`mods/chat/icons/${done ? "check" : "copy"}.svg`).size(12));
+    const renderRow = (row) => {
+      const el = div().relative().w(canvasW).h(lineH).flex_none();
+      for (const h of row.hLines) {
+        const x = h.halfR ? h.col * cellW + midX : h.col * cellW;
+        const w = h.halfL ? midX + 1 : h.halfR ? cellW - midX : h.cols * cellW;
+        el.child(div().absolute().left(x).top(midY).w(w).h(1).bg(colors[h.colorKey] ?? colors.box));
+      }
+      for (const v of row.vLines) {
+        const y = v.halfD ? midY : 0;
+        const h = v.halfU ? midY + 1 : v.halfD ? lineH - midY : lineH;
+        el.child(div().absolute().left(v.col * cellW + midX).top(y).w(1).h(h).bg(colors[v.colorKey] ?? colors.box));
+      }
+      for (const lbl of row.labels) {
+        if (lbl.center) {
+          el.child(div().absolute().left(lbl.col * cellW).top(0).w(lbl.cols * cellW).h(lineH)
+            .flex().items_center().justify_center().text_color(colors[lbl.kind] ?? colors.arrow)
+            .child(lbl.text));
+        } else {
+          el.child(div().absolute().left(lbl.col * cellW).top(0).h(lineH)
+            .flex().items_center().whitespace_nowrap().text_color(colors[lbl.kind] ?? colors.text)
+            .when(Boolean(lbl.maxCols), (d) => d.max_w(Math.max(cellW, lbl.maxCols * cellW - 2)).overflow_hidden())
+            .child(lbl.text.replace(/ /g, "\u00A0")));
+        }
+      }
+      return el;
+    };
+    const canvas = showRaw
+      ? div().id(`diag-pre-${id}`).w_full().min_w(0).px(14).py(12).overflow_x_scrollbar()
+        .when(Boolean(mono), (el) => el.font_family(mono))
+        .child(TextView.html(`diag-html-${id}`, `<pre>${code.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`)
+          .selectable(true).text_size(fontSize).line_height(`${lineH}px`).text_color(t.foreground)
+          .when(Boolean(mono), (el) => el.font_family(mono)))
+      : div().id(`diag-scroll-${id}`).w_full().min_w(0).overflow_x_scrollbar().px(16).py(14)
+        .child(v_flex().w(canvasW).gap(0).text_size(fontSize).line_height(`${lineH}px`)
+          .when(Boolean(mono), (el) => el.font_family(mono))
+          .children((diag.rows ?? []).map(renderRow)));
+    return v_flex().id(`diag-card-${id}`).w_full().min_w(0).rounded(10).overflow_hidden()
+      .border_1().border_color(t.border).bg(t.surface)
+      .child(h_flex().w_full().h(32).px(12).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border)
+        .child(div().size(7).flex_none().rounded_full().bg(t.accent))
+        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(diag.label))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(`${diag.lineCount} lines`))
+        .child(chip(`diag-mode-${id}`, showRaw ? "Blueprint" : "Raw", showRaw ? "Switch to colored blueprint view" : "Switch to selectable raw text", (_e, cx) => {
+          this.toggleCard(rawKey, cx, showRaw);
+        }, showRaw))
+        .child(chip(`diag-expand-${id}`, "Expand", "Open in wide zoomable dialog", () => {
+          openOverlay({
+            mod: "chat-file",
+            kind: "dialog",
+            width: 1080,
+            height: 0.85,
+            props: { diagram: true, code, title: diag.label, kindLabel: diag.label },
+          });
+        }))
+        .child(copyBtn))
+      .child(canvas);
   }
 
   // The command or tool running now, with its output so far, as the terminal
@@ -3445,7 +3544,7 @@ export default class Chat extends View {
     return v_flex().w_full().min_w(0).gap(4)
       .child(div().w_full().min_w(0)
         .text_size(!framed ? 12 : short ? 12.5 : 11.5).text_color(error ? t.blocked : t.muted)
-        .when(error || (!short && framed), el => el.px(12).py(8).rounded(8).bg(t.surface).border_1().border_color(error ? t.blocked : t.border))
+        .when(error || (!short && framed), el => el.px(12).py(8).rounded(10).bg(t.surface).border_1().border_color(error ? t.blocked : t.border))
         .when((!short || !framed) && Boolean(settings().font_family), el => el.font_family(settings().font_family))
         .child(TextView.html(id, `<pre>${escaped}</pre>`).selectable(true).text_color(error ? t.blocked : t.muted)
           .when((!short || !framed) && Boolean(settings().font_family), el => el.font_family(settings().font_family))

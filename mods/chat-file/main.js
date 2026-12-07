@@ -3,6 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
 import { props, theme, settings, readTextFile, writeTextFile, closeOverlay, openOverlay, notify, appHome, exec } from "herdr";
+import { parseDiagram } from "./diagram.js";
 
 const LANG = { md: "markdown", json: "json", toml: "toml", js: "javascript", sh: "bash", yaml: "yaml", yml: "yaml" };
 
@@ -70,6 +71,16 @@ export default class ChatFile extends View {
   init(_props, cx) {
     const p = props() ?? {};
     if (p.imageMenu) { this.imageCopied = false; return; }
+    if (p.diagram) {
+      this.diagramFocus = cx.focus_handle();
+      this.diagramFocus.focus();
+      cx.bind_keys([
+        { keystroke: "escape", action: "chat_diagram_close", context: "ChatDiagram" },
+      ]);
+      this.diagramFont = 13;
+      this.diagramCopied = false;
+      return;
+    }
     if (p.image) {
       this.imageFocus = cx.focus_handle();
       this.imageFocus.focus();
@@ -276,10 +287,91 @@ export default class ChatFile extends View {
     return div().id("image-overlay-pad").size_full().p(16).child(card);
   }
 
+  diagramView(p, t) {
+    const code = String(p.code ?? "");
+    const diag = parseDiagram(code, "diagram") ?? {
+      label: p.title ?? "Diagram",
+      lineCount: code.split("\n").length,
+      lines: code.replace(/\r\n/g, "\n").replace(/\t/g, "    ").split("\n").map((l) => [{ kind: "text", text: l || " " }]),
+    };
+    const mono = settings().font_family;
+    const dark = Boolean(settings().dark);
+    const fontSize = this.diagramFont ?? 13;
+    const cellW = Math.max(6, Math.round(fontSize * 0.62));
+    const lineH = Math.round(fontSize * 1.44);
+    const midX = Math.floor(cellW / 2);
+    const midY = Math.floor(lineH / 2);
+    const canvasW = Math.max(120, ((diag.maxCols ?? 40) + 1) * cellW);
+    const colors = {
+      arrow: t.accent ?? "#61afef",
+      box: dark ? "#64748b" : "#94a3b8",
+      badge: t.ansi6 ?? t.working ?? t.accent ?? "#56b6c2",
+      note: t.muted ?? "#9da5b4",
+      text: t.foreground ?? "#d7dae0",
+    };
+    const renderRow = (row) => {
+      const el = div().relative().w(canvasW).h(lineH).flex_none();
+      for (const h of row.hLines) {
+        const x = h.halfR ? h.col * cellW + midX : h.col * cellW;
+        const w = h.halfL ? midX + 1 : h.halfR ? cellW - midX : h.cols * cellW;
+        el.child(div().absolute().left(x).top(midY).w(w).h(1).bg(colors[h.colorKey] ?? colors.box));
+      }
+      for (const v of row.vLines) {
+        const y = v.halfD ? midY : 0;
+        const h = v.halfU ? midY + 1 : v.halfD ? lineH - midY : lineH;
+        el.child(div().absolute().left(v.col * cellW + midX).top(y).w(1).h(h).bg(colors[v.colorKey] ?? colors.box));
+      }
+      for (const lbl of row.labels) {
+        if (lbl.center) {
+          el.child(div().absolute().left(lbl.col * cellW).top(0).w(lbl.cols * cellW).h(lineH)
+            .flex().items_center().justify_center().text_color(colors[lbl.kind] ?? colors.arrow)
+            .child(lbl.text));
+        } else {
+          el.child(div().absolute().left(lbl.col * cellW).top(0).h(lineH)
+            .flex().items_center().whitespace_nowrap().text_color(colors[lbl.kind] ?? colors.text)
+            .when(Boolean(lbl.maxCols), (d) => d.max_w(Math.max(cellW, lbl.maxCols * cellW - 2)).overflow_hidden())
+            .child(lbl.text.replace(/ /g, "\u00A0")));
+        }
+      }
+      return el;
+    };
+    const btn = (id, label, action) => div().id(id).px(10).h(26).rounded(6)
+      .flex().items_center().justify_center().cursor_pointer().text_size(12)
+      .bg(t.raised).border_1().border_color(t.border).text_color(t.foreground)
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(action).child(label);
+    return v_flex().id("diagram-dialog").size_full().bg(t.background).text_color(t.foreground)
+      .track_focus(this.diagramFocus).key_context("ChatDiagram")
+      .on_action("chat_diagram_close", (_e, cx) => { cx.stop_propagation(); closeOverlay(p.overlay); })
+      .child(h_flex().h(44).px(16).gap(8).items_center().flex_none().border_b(1).border_color(t.border).bg(t.raised)
+        .child(div().size(8).flex_none().rounded_full().bg(t.accent))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(13.5).child(p.title ?? diag.label))
+        .child(div().text_size(11.5).text_color(t.dim).child(`${diag.lineCount} lines`))
+        .child(btn("diag-zoom-out", "−", (_e, cx) => { this.diagramFont = Math.max(9, fontSize - 1); cx.notify(); }))
+        .child(div().w(40).flex().items_center().justify_center().text_size(11.5).text_color(t.muted).child(`${fontSize}px`))
+        .child(btn("diag-zoom-in", "+", (_e, cx) => { this.diagramFont = Math.min(22, fontSize + 1); cx.notify(); }))
+        .child(btn("diag-copy-btn", svg(this.diagramCopied ? "mods/chat-file/check.svg" : "mods/chat-file/copy.svg").size(14), (_e, cx) => {
+          cx.spawn(async (cx) => {
+            const cmd = `if command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf '%s' "$1" | xclip -selection clipboard; fi`;
+            await exec("sh", ["-c", cmd, "sh", code]).catch(() => null);
+            this.diagramCopied = true;
+            cx.notify();
+            cx.timer?.after?.(1500, (cx) => { this.diagramCopied = false; cx.notify(); });
+          });
+        }).tooltip("Copy diagram"))
+        .child(btn("diag-close-btn", "Close", () => closeOverlay(p.overlay))))
+      .child(div().id("diagram-dialog-scroll").flex_1().min_h(0).min_w(0).overflow_scroll().p(20).bg(t.surface)
+        .child(v_flex().w(canvasW).gap(0).text_size(fontSize).line_height(`${lineH}px`)
+          .when(Boolean(mono), (el) => el.font_family(mono))
+          .children((diag.rows ?? []).map(renderRow))));
+  }
+
   render() {
     const t = theme();
     const p = props() ?? {};
     if (p.imageMenu) return this.imageMenuView(p, t);
+    if (p.diagram) return this.diagramView(p, t);
     if (p.image) return this.imageView(p, t);
     const btn = (id, label, action, primary) => div().id(id).px(12).py(5).rounded(7).cursor_pointer().text_size(12.5)
       .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)

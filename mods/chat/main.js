@@ -23,7 +23,7 @@ import { bindingKey, chooseBinding } from "./binding.js";
 import { Tail, locate, agentKind, machineOf } from "./source.js";
 import { catalog, launchArgv, modelName, switchModel, CLAUDE_EFFORTS } from "./models.js";
 import { emojify, emojiMatches } from "./emoji.js";
-import { parsePrompt, choose, toggleChoice, menuAtBottom } from "./prompt.js";
+import { parsePrompt, choose, toggleChoice, menuAtBottom, matchOptionIndex } from "./prompt.js";
 import { loadCommands, matchCommands } from "./commands.js";
 import { askSide, sessionOf, control, listSessions, listAgySessions, askCodexSide, codexCalls } from "./sdk.js";
 import { copyText, pasteImage, pickFiles, imageSize } from "./platform.js";
@@ -346,6 +346,7 @@ export default class Chat extends View {
     this.resetOutline();
     this.ticks = 0;
     this.screenSeq = 0;
+    this.promptBusy = false;
     this.catalogs = {};
     this.cmds = null; // the / menu's commands for this agent and folder
     // The side chat (/btw): questions about the conversation, answered by a
@@ -1766,14 +1767,24 @@ export default class Chat extends View {
     const P = this.panel;
     const q = P?.q ?? (this.screen ? parsePrompt(this.screen) : null);
     const customIdx = q?.options?.findIndex((o) => /^(?:type something|other)\b/i.test(o)) ?? -1;
+    if (!P && this.promptBusy) return;
+    if (!P) this.promptBusy = true;
     cx.spawn(async (cx) => {
-      if (customIdx >= 0) {
-        this.panelKeys(...choose(q.selected, customIdx));
-        await sleep(cx, 80);
+      try {
+        if (customIdx >= 0) {
+          const seq = choose(q.selected, customIdx);
+          if (P) {
+            P.gone = 0; P.at = Date.now(); P.closing = null;
+          }
+          await this.sendKeySequence(seq, cx);
+          await sleep(cx, 80);
+        }
+        await hc(["send", this.term, text]);
+        if (!P) await this.refreshPromptScreen(cx, 220);
+      } finally {
+        if (!P) this.promptBusy = false;
+        cx.notify();
       }
-      await hc(["send", this.term, text]);
-      if (!P) { this.screenSeq++; this.screen = this.idleAsk = null; this.syncAsking?.(); }
-      cx.notify();
     });
   }
 
@@ -1869,6 +1880,7 @@ export default class Chat extends View {
     this.liveAgyStatus = null;
     this.tuiQueued = [];
     this.tuiQueueBusy = false;
+    this.promptBusy = false;
     this.side = { open: false, items: [], off: 0, viewH: 0, contentH: 0 };
     this.resetOutline();
     this.gen++;
@@ -2063,7 +2075,9 @@ export default class Chat extends View {
     // already reports a status has started: until its log loads, its screen
     // is the conversation, and a numbered list there isn't a question.
     const started = ["working", "idle", "done"].includes(term?.status);
-    if (term?.status === "blocked" || (term && !this.t && term.state === "live" && !started)) {
+    if (this.promptBusy) {
+      // Let sendPromptKeys finish and refresh the prompt screen without racing.
+    } else if (term?.status === "blocked" || (term && !this.t && term.state === "live" && !started)) {
       this.idleAsk = null;
       this.syncAsking?.();
       const seq = ++this.screenSeq;
@@ -2087,6 +2101,24 @@ export default class Chat extends View {
         if (!ask && this.error === ASK_FIRST) this.error = null;
         this.idleAsk = ask;
         this.screen = ask ? screen : null;
+        this.syncAsking?.();
+        cx.notify();
+      });
+    } else if (this.t && term?.state === "live" && this.hasOpenInteractiveQuestion() && !this.panelLive()) {
+      // Interactive TUI question tools (ask_question, request_user_input) may
+      // keep term.status as "working" while showing a live picker in the terminal.
+      const seq = ++this.screenSeq;
+      cx.spawn(async (cx) => {
+        const r = await hc(["read", this.term, "--lines", "40"]).catch(() => null);
+        if (seq !== this.screenSeq || !r) return;
+        const screen = (r.stdout ?? "").replace(/\s+$/, "");
+        const ask = menuAtBottom(screen);
+        const parsed = parsePrompt(screen);
+        const found = ask || (parsed ? "menu" : null);
+        if (!found && !this.idleAsk && !this.screen) return;
+        if (!found && this.error === ASK_FIRST) this.error = null;
+        this.idleAsk = found;
+        this.screen = found ? screen : null;
         this.syncAsking?.();
         cx.notify();
       });
@@ -2132,8 +2164,11 @@ export default class Chat extends View {
           this.grew = true;
           if (this.chatVisible()) this.cacheShown(cx);
           this.nameSpace();
-          if (this.t?.pendingQuestion && this.outbox?.items.length) this.pumpOutbox(cx);
+          if (this.t?.pendingQuestion && !this.t.pendingQuestion.interactive && this.outbox?.items.length) this.pumpOutbox(cx);
           this.syncAsking?.();
+          if (this.hasOpenInteractiveQuestion?.() && !this.screen && !this.promptBusy && !this.panelLive?.()) {
+            cx.spawn(async (cx) => { await this.refreshPromptScreen(cx, 120); });
+          }
           if (state.kind === "codex" || state.kind === "claude") {
             const st = this.t?.turnState ?? this.t?.codexTurn;
             this.tracer?.record("tail_batch", {
@@ -2309,7 +2344,7 @@ export default class Chat extends View {
       scope: verified ? outboxScope(term, session) : null,
       status: this.idleAsk ? "blocked" : term?.status,
       turn: term?.turn,
-      answering: Boolean(this.t?.pendingQuestion),
+      answering: Boolean(this.t?.pendingQuestion && !this.t.pendingQuestion.interactive),
     };
   }
 
@@ -4553,9 +4588,121 @@ export default class Chat extends View {
     return scroll;
   }
 
-  answerQuestionCard(entry, text, cx) {
+  hasOpenInteractiveQuestion() {
+    const pending = this.t?.pendingQuestion;
+    if (pending && pending.interactive && !pending.answered && !pending.closed) return true;
+    const entries = this.t?.entries;
+    if (!Array.isArray(entries)) return false;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e.kind === "question" && e.interactive && !e.answered && !e.closed) return true;
+    }
+    return false;
+  }
+
+  async sendKeySequence(keys, cx) {
+    const list = (keys ?? []).filter(Boolean);
+    if (!this.term || !list.length) return;
+    for (let i = 0; i < list.length; i++) {
+      await hc(["keys", this.term, list[i]]);
+      if (i < list.length - 1) await sleep(cx, 35);
+    }
+  }
+
+  async refreshPromptScreen(cx, delayMs = 220) {
+    if (!this.term) return null;
+    const term = this.term;
+    const seq = ++this.screenSeq;
+    if (delayMs > 0) await sleep(cx, delayMs);
+    if (seq !== this.screenSeq || this.term !== term) return null;
+    const r = await hc(["read", term, "--lines", "40"]).catch(() => null);
+    if (seq !== this.screenSeq || this.term !== term || !r) return null;
+    const screen = (r.stdout ?? "").replace(/\s+$/, "");
+    const cur = this.terminal?.();
+    const ask = menuAtBottom(screen);
+    const parsed = parsePrompt(screen);
+    if (cur?.status === "blocked") {
+      this.idleAsk = null;
+      this.screen = screen;
+    } else if (ask || (parsed && this.hasOpenInteractiveQuestion())) {
+      this.idleAsk = ask || "menu";
+      this.screen = screen;
+    } else {
+      if (this.error === ASK_FIRST) this.error = null;
+      this.screen = null;
+      this.idleAsk = null;
+    }
+    this.syncAsking?.();
+    cx.notify();
+    return this.screen;
+  }
+
+  sendPromptKeys(keys, cx, opts = {}) {
+    const list = (keys ?? []).filter(Boolean);
+    if (!this.term || !list.length || this.promptBusy) return false;
+    const { delayMs = 220 } = opts;
+    this.promptBusy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.sendKeySequence(list, cx);
+        await this.refreshPromptScreen(cx, delayMs);
+      } finally {
+        this.promptBusy = false;
+        cx.notify();
+      }
+    });
+    return true;
+  }
+
+  answerQuestionCard(entry, text, cx, optionIndex = null) {
     const reply = String(text ?? "").trim();
     if (!reply) return;
+    if (entry?.interactive && this.term) {
+      if (this.promptBusy) return;
+      this.promptBusy = true;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          let screen = this.screen;
+          let q = screen ? parsePrompt(screen) : null;
+          if (!q) {
+            const r = await hc(["read", this.term, "--lines", "40"]).catch(() => null);
+            screen = (r?.stdout ?? "").replace(/\s+$/, "");
+            q = screen ? parsePrompt(screen) : null;
+          }
+          if (q) {
+            const idx = typeof matchOptionIndex === "function"
+              ? matchOptionIndex(q.options, reply, optionIndex)
+              : (Number.isInteger(optionIndex) && optionIndex >= 0 && optionIndex < q.options.length ? optionIndex : -1);
+            if (idx >= 0) {
+              const isMulti = Boolean(q.multi && q.boxes?.[idx]);
+              const keys = isMulti ? toggleChoice(q.selected, idx) : choose(q.selected, idx);
+              await this.sendKeySequence(keys, cx);
+              if (!isMulti && (entry.questions?.length ?? 1) <= 1) {
+                entry.answered = true;
+                entry.answer = reply;
+                this.t?.answerQuestion?.(reply, entry.id ?? null);
+              }
+              await this.refreshPromptScreen(cx, 220);
+              return;
+            }
+          }
+          const st = this.terminal?.()?.status;
+          const ask = screen ? menuAtBottom(screen) : null;
+          if (screen && (ask || st === "working" || st === "blocked")) {
+            this.screen = screen;
+            this.idleAsk = ask || (st === "blocked" ? null : "menu");
+            this.syncAsking?.();
+          }
+          this.error = "Unable to match this option in the terminal menu — pick from the box below or click Show terminal.";
+        } finally {
+          this.promptBusy = false;
+          cx.notify();
+        }
+      });
+      return;
+    }
     const context = this.queueContext();
     if (!context.scope && ["working", "blocked"].includes(this.terminal()?.status)) {
       this.error = "Wait for the conversation to be identified before replying.";
@@ -4609,8 +4756,8 @@ export default class Chat extends View {
         const optWrap = hasDesc ? v_flex().w_full().gap(4) : h_flex().w_full().flex_wrap().gap(6);
         for (let oi = 0; oi < q.options.length; oi++) {
           const opt = q.options[oi];
-          const reply = multiQ ? `${q.header || `Q${qi + 1}`}: ${opt.label}` : opt.label;
-          const btn = this.button(`qc-${e.key}-${qi}-${oi}`, opt.label, (_, cx) => this.answerQuestionCard(e, reply, cx), t, oi === 0);
+          const reply = multiQ && !e.interactive ? `${q.header || `Q${qi + 1}`}: ${opt.label}` : opt.label;
+          const btn = this.button(`qc-${e.key}-${qi}-${oi}`, opt.label, (_, cx) => this.answerQuestionCard(e, reply, cx, oi), t, oi === 0);
           if (hasDesc && opt.description) {
             optWrap.child(h_flex().w_full().min_w(0).gap(8).items_center()
               .child(btn)
@@ -4652,12 +4799,13 @@ export default class Chat extends View {
     const form = this.idleAsk === "form";
     const q = form ? null : parsePrompt(this.screen);
     const hasCustom = Boolean(q?.options?.some((o) => /^(?:type something|other)\b/i.test(o)));
-    const key = (k, label) => this.button(`key-${k}`, label, () => hc(["keys", this.term, k]), t);
+    const key = (k, label) => this.button(`key-${k}`, label, (_e, cx) => this.sendPromptKeys([k], cx), t);
     const mono = settings().font_family;
     const lines = (this.screen ?? "").split("\n").filter((l, i, a) => l.trim() || (i > 0 && a[i - 1].trim()));
     return v_flex().w_full().min_w(0).p(12).gap(10).rounded(10).border_1().border_color(t.blocked).bg(t.background)
       .child(h_flex().gap(8).items_center()
         .child(div().flex_1().font_semibold().text_size(12.5).text_color(t.blocked).child(title))
+        .when(Boolean(this.promptBusy), (el) => el.child(div().text_size(11).text_color(t.muted).child("Sending…")))
         .child(this.button("go-term2", "Show terminal", (_e, cx) => this.showTerminal(cx), t)))
       .when(Boolean(q?.question), (el) => el.child(this.promptQuestion("question", q.question, t)))
       .when(Boolean(q), (el) => el.child(v_flex().w_full().min_w(0).gap(6).children(q.options.map((o, n) =>
@@ -4665,15 +4813,9 @@ export default class Chat extends View {
           .border_color(n === q.selected ? t.accent : t.border).bg(n === q.selected ? t.selected : t.surface)
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
-            if (q.multi && q.boxes?.[n]) {
-              hc(["keys", this.term, ...toggleChoice(q.selected, n)]);
-              q.selected = n;
-              q.checked[n] = !q.checked[n];
-            } else {
-              hc(["keys", this.term, ...choose(q.selected, n)]);
-              this.screenSeq++; this.screen = this.idleAsk = null; this.syncAsking?.();
-            }
-            cx.notify();
+            if (this.promptBusy) return;
+            const keys = q.multi && q.boxes?.[n] ? toggleChoice(q.selected, n) : choose(q.selected, n);
+            this.sendPromptKeys(keys, cx);
           })
           .child(div().flex_none().w(16).text_color(q.multi && q.boxes?.[n] && q.checked?.[n] ? t.accent : t.dim)
             .child(q.multi && q.boxes?.[n] ? (q.checked?.[n] ? "☑" : "☐") : String(n + 1)))
@@ -4748,8 +4890,11 @@ export default class Chat extends View {
     const waitingReply = Boolean(this.t?.hasOpenQuestion?.());
     const reportMsg = this.current().kind === "agy" ? null : term.report?.msg;
     const showWorkingRow = working && (waitingReply || !this.running || inlineQueue || (reportMsg && reportMsg !== this.running.title));
+    const interactiveWait = Boolean(this.hasOpenInteractiveQuestion?.());
     const workingText = waitingReply
-      ? (reportMsg ? `${reportMsg} · Waiting for your reply (sends now)` : "Waiting for your reply — next message sends now")
+      ? (interactiveWait
+        ? (reportMsg ? `${reportMsg} · Waiting for your selection` : "Waiting for your selection")
+        : (reportMsg ? `${reportMsg} · Waiting for your reply (sends now)` : "Waiting for your reply — next message sends now"))
       : (reportMsg || "Working…");
     const icon = (id, text, action, on) => div().id(id).flex_none().size(30).rounded_full().flex().items_center().justify_center()
       .cursor_pointer().text_size(16).text_color(t.muted).when(Boolean(on), (el) => el.bg(t.hover))

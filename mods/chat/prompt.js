@@ -1,16 +1,21 @@
 // Reads a question an agent asks on its terminal screen (a trust or
 // permission prompt): the question's text and its choices, if it has any.
 
-const MARKER = /^(\s*)([❯›>])\s+/;
+const MARKER = /^(\s*)([❯›>▸→])\s+/;
 const NUMBER = /^\s*\d+[.)]\s+/;
-const HINT = /(enter\s+(?:to\s+)?(?:confirm|select|continue|submit)|esc\s+(?:to\s+)?(?:cancel|exit|back)|↑\/↓|to navigate)/i;
-const RULE = /^\s*[─━—\-▔▁═]{8,}\s*$/;
+const HINT = /(enter\s+(?:to\s+)?(?:confirm|select|continue|submit)|esc\s+(?:to\s+)?(?:cancel|exit|back)|space\s+(?:to\s+)?toggle|↑\/↓|to navigate|回车.*(?:确认|选择|提交)|空格.*(?:选择|切换))/i;
+const RULE = /^\s*[╭╮╰╯┌┐└┘├┤┬┴┼─━—\-▔▁═┃│]{8,}\s*$/;
+
+function unwrapBoxLine(line) {
+  const m = /^\s*[│┃](.*)[│┃]\s*$/.exec(line);
+  return m ? m[1] : line;
+}
 
 // A menu waiting at the bottom of the screen: its hint line ("Enter to confirm ·
 // Esc to cancel") is among the last lines. "form" when ←/→ change its values,
 // which a pick-one list can't show.
 export function menuAtBottom(screen) {
-  let lines = (screen ?? "").split("\n").filter((l) => l.trim());
+  let lines = (screen ?? "").split("\n").map(unwrapBoxLine).filter((l) => l.trim());
   // Claude keeps its input box (a rule, ❯, a rule, its footer) under the menu.
   const rules = lines.flatMap((l, i) => (RULE.test(l) ? [i] : []));
   const box = rules.at(-2);
@@ -29,8 +34,9 @@ const FIELD_OR_CMD = /^(?:(?:Environment|Reason|Command|Directory|Working direct
 export function parsePrompt(screen) {
   // A ✔ marks the current choice; read it as an indent, so its line lines up.
   const current = new Set();
-  const lines = (screen ?? "").split("\n").map((l, i) => {
-    const m = /^(\s*(?:[❯›>]\s+)?)[✔✓]\s/.exec(l);
+  const lines = (screen ?? "").split("\n").map((raw, i) => {
+    const l = unwrapBoxLine(raw);
+    const m = /^(\s*(?:[❯›>▸→]\s+)?)[✔✓]\s/.exec(l);
     if (!m) return l;
     current.add(i);
     return m[1] + "  " + l.slice(m[0].length);
@@ -111,4 +117,31 @@ export function choose(from, to) {
 export function toggleChoice(from, to) {
   const keys = Array(Math.abs(to - from)).fill(to > from ? "down" : "up");
   return [...keys, "space"];
+}
+
+// Match a clicked question-card option against the live TUI menu's parsed options.
+export function matchOptionIndex(options = [], label = "", fallbackIndex = null) {
+  if (!Array.isArray(options) || !options.length) return -1;
+  const norm = (s) => String(s ?? "")
+    .replace(/^\s*\d+[.)]\s+/, "")
+    .replace(/\s*\(recommended\)\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  const target = norm(label);
+  if (target) {
+    const exact = options.findIndex((o) => norm(o) === target);
+    if (exact >= 0) return exact;
+    const prefix = options.findIndex((o) => {
+      const cand = norm(o);
+      return cand.startsWith(target) || target.startsWith(cand);
+    });
+    if (prefix >= 0) return prefix;
+    const sub = options.findIndex((o) => norm(o).includes(target));
+    if (sub >= 0) return sub;
+  }
+  if (Number.isInteger(fallbackIndex) && fallbackIndex >= 0 && fallbackIndex < options.length) {
+    return fallbackIndex;
+  }
+  return -1;
 }

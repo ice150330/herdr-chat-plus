@@ -150,6 +150,15 @@ const ASYNC_QUESTION_TOOLS = new Set([
   "ask_question",
 ]);
 
+const SYNC_QUESTION_TOOLS = new Set([
+  "request_user_input",
+  "ask_question",
+]);
+
+export function isSyncQuestionTool(name) {
+  return SYNC_QUESTION_TOOLS.has(name);
+}
+
 export function decodeAgyToolArgs(args) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return args ?? {};
   const out = {};
@@ -231,7 +240,9 @@ function normalizeQuestionList(items) {
         }).filter(Boolean)
       : [];
     if (!title && !options.length) continue;
-    out.push({ id: item.id ?? null, header, question: text || header, title, options });
+    const q = { id: item.id ?? null, header, question: text || header, title, options };
+    if (item.is_multi_select || item.multiSelect || item.multi) q.multi = true;
+    out.push(q);
   }
   return out;
 }
@@ -301,7 +312,7 @@ export class Transcript {
     return entry;
   }
 
-  question(id, questions) {
+  question(id, questions, interactive = false) {
     if (!questions?.length) return null;
     if (id && this.questionCallIds.has(id)) return null;
     if (id) this.questionCallIds.add(id);
@@ -311,7 +322,9 @@ export class Transcript {
     const text = questions
       .map((q) => [q.header, q.question || q.title, ...(q.options ?? []).map((o) => o.label)].filter(Boolean).join(" "))
       .join("\n");
-    const entry = this.push({ kind: "question", id: id ?? null, questions, text, answered: false, closed: false, answer: null });
+    const rec = { kind: "question", id: id ?? null, questions, text, answered: false, closed: false, answer: null };
+    if (interactive) rec.interactive = true;
+    const entry = this.push(rec);
     this.pendingQuestion = entry;
     return entry;
   }
@@ -610,7 +623,7 @@ export class Transcript {
         const args = decodeAgyToolArgs(call.args);
         const qs = parseAsyncQuestions(name, args);
         if (qs) {
-          this.question(id, qs);
+          this.question(id, qs, isSyncQuestionTool(name));
           this.pendingAgyTools.push({ id, isQuestion: true });
         } else {
           this.toolUse(id, name, args);
@@ -904,7 +917,7 @@ export class Transcript {
       const name = p.name ?? p.type.replace(/_call$/, "");
       const qs = parseAsyncQuestions(name, p.arguments ?? p.input ?? p.action);
       if (qs) {
-        this.question(id, qs);
+        this.question(id, qs, isSyncQuestionTool(name));
       } else {
         this.toolUse(id, name, p.arguments ?? p.input ?? p.action);
         if (p.type === "web_search_call" && p.status && p.status !== "in_progress") {

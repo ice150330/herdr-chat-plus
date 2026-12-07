@@ -7,12 +7,42 @@
 // chat's tab while it's away. The chat and its pane header each keep a copy
 // of this file (a mod can't import another's): change both together.
 
-import { exec, hc, panes } from "herdr";
+import { exec, hc, panes, home, window as appWindow } from "herdr";
 
-// An app command through the CLI, awaited: run() from a mod returns nothing
-// and doesn't keep calls in order.
+function isLocalWindows() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
+// 直接调用 herdr-app CLI 执行同步命令，避免在 Windows 下依赖 sh。
 export async function herdr(command, args) {
-  const r = await exec("sh", ["-c", 'H=$(command -v herdr-app || echo "$HOME/.local/bin/herdr-app"); exec "$H" do "$1" "$2"', "sh", command, JSON.stringify(args)]);
+  const payload = JSON.stringify(args);
+  const h = typeof home === "function" ? (home() ?? "") : "";
+  const candidates = isLocalWindows()
+    ? [
+        "herdr-app",
+        ...(h ? [`${h}\\AppData\\Local\\Programs\\herdr-app\\herdr-app.exe`] : []),
+      ]
+    : [
+        "herdr-app",
+        ...(h ? [`${h}/.local/bin/herdr-app`] : []),
+        "/Applications/Herdr.app/Contents/MacOS/Herdr",
+        "/Applications/Agents/Herdr.app/Contents/MacOS/Herdr",
+      ];
+  let r = null;
+  let lastError = null;
+  for (const bin of candidates) {
+    try {
+      const res = await exec(bin, ["do", command, payload]);
+      r = res;
+      if (res.code !== 127 && res.code !== 9009) break;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (!r) throw lastError ?? new Error("herdr-app CLI not found");
   let out = null;
   try { out = JSON.parse(r.stdout); } catch {}
   if (r.code !== 0 || !out || out.error) throw new Error(out?.error ?? (r.stderr.trim() || `${command} failed`));
@@ -21,7 +51,16 @@ export async function herdr(command, args) {
 
 const local = (id) => String(id).split("/").pop();
 const machine = (address) => (address.includes("/") ? address.split("/")[0] : null);
-const pause = (s) => exec("sh", ["-c", `sleep ${s}`]);
+// 跨平台短暂停顿：Windows 下使用 Python sleep，类 Unix 直接调用 sleep
+const pause = async (s) => {
+  const sec = Number(s) || 0.1;
+  if (isLocalWindows()) {
+    try { await exec("python", ["-c", `import time; time.sleep(${sec})`]); return; } catch {}
+    try { await exec("py", ["-3", "-c", `import time; time.sleep(${sec})`]); return; } catch {}
+  }
+  try { await exec("sleep", [String(sec)]); return; } catch {}
+  await exec("sh", ["-c", `sleep ${sec}`]).catch(() => {});
+};
 
 async function labels(address) {
   const r = await hc(["get", address, "--json"]);

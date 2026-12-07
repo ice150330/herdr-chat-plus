@@ -14,8 +14,93 @@ import { conversationTitle, hasActionRequired, isAgyTerminal, loadAgyTitles, sav
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { panes, props, run, exec, theme, home, terminals, openOverlay, closeOverlay, spaces, shared, setShared, notify } from "herdr";
+import { panes, props, run, exec, theme, home, terminals, openOverlay, closeOverlay, spaces, shared, setShared, notify, window as appWindow } from "herdr";
 import { herdr, away, hide, show, switchView } from "./backstage.js";
+
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
+const AGY_RENAME_WIN_PY = [
+  'ctypes, pathlib, re, sys = map(__import__, ("ctypes", "pathlib", "re", "sys"))',
+  'wt = __import__("ctypes.wintypes", fromlist=["DWORD"])',
+  'if hasattr(sys.stdout, "reconfigure"):',
+  '    sys.stdout.reconfigure(encoding="utf-8", errors="replace")',
+  'cid = sys.argv[1]',
+  'pid = int(sys.argv[2])',
+  'prev = int(sys.argv[3])',
+  'home = pathlib.Path.home()',
+  'h = home / ".gemini" / "antigravity-cli" / "history.jsonl"',
+  'if not h.is_file():',
+  '    sys.exit(0)',
+  'if not cid and pid > 0:',
+  '    try:',
+  '        TH32CS_SNAPPROCESS = 0x2',
+  '        class PROCESSENTRY32W(ctypes.Structure):',
+  '            _fields_ = [',
+  '                ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),',
+  '                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD),',
+  '                ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),',
+  '                ("pcPriClassBase", wt.LONG), ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260)',
+  '            ]',
+  '        k32 = ctypes.windll.kernel32',
+  '        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)',
+  '        children = {}',
+  '        if snap and snap != -1:',
+  '            try:',
+  '                pe = PROCESSENTRY32W(); pe.dwSize = ctypes.sizeof(pe)',
+  '                if k32.Process32FirstW(snap, ctypes.byref(pe)):',
+  '                    while True:',
+  '                        children.setdefault(pe.th32ParentProcessID, []).append(pe.th32ProcessID)',
+  '                        if not k32.Process32NextW(snap, ctypes.byref(pe)): break',
+  '            finally: k32.CloseHandle(snap)',
+  '        tree, q, seen = [], [pid], {pid}',
+  '        while q:',
+  '            cur = q.pop(0); tree.append(cur)',
+  '            for c in children.get(cur, []):',
+  '                if c not in seen: seen.add(c); q.append(c)',
+  '        tree_set = set(tree)',
+  '        class RM_UNIQUE_PROCESS(ctypes.Structure):',
+  '            _fields_ = [("dwProcessId", wt.DWORD), ("ProcessStartTime", wt.FILETIME)]',
+  '        class RM_PROCESS_INFO(ctypes.Structure):',
+  '            _fields_ = [',
+  '                ("Process", RM_UNIQUE_PROCESS), ("strAppName", wt.WCHAR * 256),',
+  '                ("strServiceShortName", wt.WCHAR * 64), ("ApplicationType", wt.DWORD),',
+  '                ("AppStatus", wt.ULONG), ("TSSessionId", wt.DWORD), ("bRestartable", wt.BOOL)',
+  '            ]',
+  '        rm = ctypes.windll.rstrtmgr',
+  '        pres_dir = home / ".gemini" / "antigravity-cli" / "presence"',
+  '        if pres_dir.is_dir():',
+  '            for lock in sorted(pres_dir.glob("*.lock"), key=lambda p: p.stat().st_mtime, reverse=True):',
+  '                sess = wt.DWORD(0); key = ctypes.create_unicode_buffer(64)',
+  '                if rm.RmStartSession(ctypes.byref(sess), 0, key) != 0: continue',
+  '                try:',
+  '                    arr = (wt.LPCWSTR * 1)(str(lock))',
+  '                    if rm.RmRegisterResources(sess, 1, arr, 0, None, 0, None) != 0: continue',
+  '                    needed, count, reason = wt.UINT(0), wt.UINT(16), wt.DWORD(0)',
+  '                    infos = (RM_PROCESS_INFO * 16)()',
+  '                    res = rm.RmGetList(sess, ctypes.byref(needed), ctypes.byref(count), infos, ctypes.byref(reason))',
+  '                    if res == 234 and needed.value > 0:',
+  '                        infos = (RM_PROCESS_INFO * needed.value)(); count = wt.UINT(needed.value)',
+  '                        res = rm.RmGetList(sess, ctypes.byref(needed), ctypes.byref(count), infos, ctypes.byref(reason))',
+  '                    if res == 0 and any(infos[i].Process.dwProcessId in tree_set for i in range(count.value)):',
+  '                        m = re.fullmatch(r"([0-9a-fA-F-]{36})\\.lock", lock.name)',
+  '                        if m:',
+  '                            cid = m.group(1); break',
+  '                finally: rm.RmEndSession(sess)',
+  '    except Exception:',
+  '        pass',
+  'size = h.stat().st_size',
+  'start = max(0, size - 32768) if (prev <= 0 or prev > size) else prev',
+  'sys.stdout.write(f"{size}\\n{cid}\\n")',
+  'if start < size:',
+  '    with h.open("rb") as f:',
+  '        f.seek(start)',
+  '        sys.stdout.write(f.read().decode("utf-8", errors="replace"))',
+].join("\n");
 
 
 const agyHistoryOffsets = new Map();
@@ -53,9 +138,20 @@ if [ "$start" -le "$size" ]; then
   tail -c +"$start" "$h" 2>/dev/null
 fi
 `;
-  const r = machine
-    ? await exec("hc", ["exec", "--on", machine, "sh", "-c", script]).catch(() => null)
-    : await exec("sh", ["-c", script]).catch(() => null);
+  let r = null;
+  if (!machine && isLocalWin()) {
+    for (const [cmd, cmdArgs] of [
+      ["python", ["-c", AGY_RENAME_WIN_PY, cid ?? "", String(pid), String(prevOffset)]],
+      ["py", ["-3", "-c", AGY_RENAME_WIN_PY, cid ?? "", String(pid), String(prevOffset)]],
+    ]) {
+      const res = await exec(cmd, cmdArgs).catch(() => null);
+      if (res && res.code !== 9009 && res.code !== 127) { r = res; break; }
+    }
+  } else {
+    r = machine
+      ? await exec("hc", ["exec", "--on", machine, "sh", "-c", script]).catch(() => null)
+      : await exec("sh", ["-c", script]).catch(() => null);
+  }
   if (!r || r.code !== 0 || !r.stdout) return false;
   const nl1 = r.stdout.indexOf("\n");
   const nl2 = nl1 >= 0 ? r.stdout.indexOf("\n", nl1 + 1) : -1;
@@ -84,7 +180,12 @@ function icon(p, size, color) {
 function folder(cwd) {
   if (!cwd) return "";
   const h = home();
-  return cwd === h ? "~" : cwd.startsWith(h + "/") ? "~" + cwd.slice(h.length) : cwd;
+  if (!h) return cwd;
+  const norm = (p) => (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/").toLowerCase() : p);
+  const nc = norm(cwd), nh = norm(h).replace(/\/+$/, "");
+  if (nc === nh) return "~";
+  if (nc.startsWith(nh + "/")) return "~" + cwd.slice(h.replace(/[\\/]+$/, "").length);
+  return cwd;
 }
 
 function attentionState(term, p) {

@@ -47,7 +47,7 @@ export function userAttachments(text) {
       const path = token?.[1] != null ? token[1].replace(/'\\''/g, "'")
         : token?.[2] != null ? token[2]
         : (token?.[3] ?? "").replace(/\\([ \\'"()&;$`!*?[\]{}<>|#~])/g, "$1");
-      if (!/(?:^|\/)(?:(?:herdr[^/]*\/)?data\/chat\/files|herdr-core\/[^/]+\/files)\//i.test(path)
+      if (!/(?:^|[\\/])(?:(?:herdr[^\\/]*[\\/])?data[\\/]chat[\\/]files|herdr-core[\\/][^\\/]+[\\/]files)[\\/]/i.test(path)
         || !/^(?:\/|[A-Za-z]:[\\/])/.test(path)) break;
       files.push({ path, bytes: null, name: path.split(/[\\/]/).pop() });
       text = text.slice(token[0].length).trimStart();

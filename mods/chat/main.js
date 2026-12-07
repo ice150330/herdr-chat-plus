@@ -26,7 +26,7 @@ import { emojify, emojiMatches } from "./emoji.js";
 import { parsePrompt, choose, toggleChoice, menuAtBottom, matchOptionIndex } from "./prompt.js";
 import { loadCommands, matchCommands } from "./commands.js";
 import { askSide, sessionOf, control, listSessions, listAgySessions, askCodexSide, codexCalls } from "./sdk.js";
-import { copyText, pasteImage, pasteClipboardFiles, pickFiles, imageSize } from "./platform.js";
+import { copyText, pasteImage, pasteClipboardFiles, pickFiles, imageSize, isLocalWindows, execPython } from "./platform.js";
 import { live, liveSnapshot } from "./stream.js";
 import { CodexHandoff } from "./handoff.js";
 import { HandoffTracer } from "./trace.js";
@@ -122,9 +122,21 @@ function cachedChangeOverview(files) {
 
 const sleep = (cx, ms) => new Promise((r) => cx.timer.after(ms, () => r()));
 const hash = (s) => createHash("sha1").update(s).digest("hex").slice(0, 16);
-const shellEscape = (p) => p.replace(/([ \\'"()&;$`!*?[\]{}<>|#~])/g, "\\$1");
+// Windows 路径先将反斜杠转为正斜杠，避免 shellEscape 对路径分隔符重复转义
+const shellEscape = (p) => {
+  const s = /^[A-Za-z]:[\\/]/.test(p ?? "") ? String(p).replace(/\\/g, "/") : String(p ?? "");
+  return s.replace(/([ \\'"()&;$`!*?[\]{}<>|#~])/g, "\\$1");
+};
 const localId = (id) => id?.split("/").pop();
-const tilde = (p) => (p?.startsWith(home()) ? "~" + p.slice(home().length) : p);
+const normPathCmp = (p) => (typeof p === "string" ? (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/").toLowerCase() : p) : "");
+const tilde = (p) => {
+  const h = home();
+  if (!p || !h) return p;
+  const np = normPathCmp(p), nh = normPathCmp(h).replace(/\/+$/, "");
+  if (np === nh) return "~";
+  if (np.startsWith(nh + "/")) return "~" + p.slice(h.replace(/[\\/]+$/, "").length);
+  return p;
+};
 
 // The shown space: where a new chat starts by default.
 const activeSpace = () => spaces().find((s) => s.active) ?? null;
@@ -132,15 +144,20 @@ const activeSpace = () => spaces().find((s) => s.active) ?? null;
 // Runs independently of the dialog after space.new changes the current space.
 const NEW_SPACE = `
 json, os, shutil, subprocess, sys, time = map(__import__, ("json", "os", "shutil", "subprocess", "sys", "time"))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 spec, tree, extra = map(json.loads, sys.argv[1:4])
+local_app = os.environ.get("LOCALAPPDATA", "")
 cli = next((c for c in (
     shutil.which("herdr-app"),
+    shutil.which("herdr-app.exe"),
+    os.path.join(local_app, "Programs", "herdr-app", "herdr-app.exe") if local_app else None,
     os.path.expanduser("~/.local/bin/herdr-app"),
     "/Applications/Herdr.app/Contents/MacOS/Herdr",
     "/Applications/Agents/Herdr.app/Contents/MacOS/Herdr",
-) if c and os.access(c, os.X_OK)), "herdr-app")
+) if c and os.path.isfile(c) and (os.name == "nt" or os.access(c, os.X_OK))), "herdr-app")
 def call(command, args):
-    result = subprocess.run([cli, "do", command, json.dumps(args)], capture_output=True, text=True, check=True)
+    result = subprocess.run([cli, "do", command, json.dumps(args)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     reply = json.loads(result.stdout)
     if reply.get("error"): raise RuntimeError(reply["error"])
     return reply
@@ -152,7 +169,7 @@ def find(node, id):
 opened = call("space.new", spec)
 listing = None
 for attempt in range(40):
-    listing = json.loads(subprocess.check_output([cli, "ls"], text=True))
+    listing = json.loads(subprocess.check_output([cli, "ls"], text=True, encoding="utf-8", errors="replace"))
     targets = [p for s in listing["spaces"] for t in s["tabs"] if t["id"] == opened["tab"]
                for p in t.get("terminals", []) if p["terminal"] == opened["terminal"]]
     if len(targets) == 1: break
@@ -208,6 +225,35 @@ const AGY_MODES = [
   { id: "plan", label: "Plan mode", desc: "Antigravity plans and reads, and changes nothing" },
 ];
 const modesOf = (kind) => (kind === "codex" ? CODEX_MODES : kind === "agy" ? AGY_MODES : MODES);
+const IS_WIN = () => {
+  try {
+    const p = typeof appWindow === "function" ? appWindow()?.platform : null;
+    if (p) return p === "windows";
+  } catch {}
+  try {
+    if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true;
+  } catch {}
+  try {
+    if (typeof process !== "undefined" && process?.platform === "win32") return true;
+  } catch {}
+  return false;
+};
+const runPyLocal = async (args, options = {}) => {
+  if (typeof execPython === "function") return execPython(args, options);
+  const localWin = !options?.on && IS_WIN();
+  const candidates = localWin ? [["python", args], ["py", ["-3", ...args]], ["python3", args]] : [["python3", args], ["python", args]];
+  let last = null, err = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const r = await exec(cmd, cmdArgs, options);
+      last = r;
+      if (r.code !== 9009 && r.code !== 127) return r;
+      if (r.stdout && r.stdout.trim()) return r;
+    } catch (e) { err = e; }
+  }
+  if (last) return last;
+  throw err ?? new Error("Python runtime not found");
+};
 // Shortcuts: ⌘ on macOS, Ctrl on Linux and Windows.
 const MAC = (() => { try { return appWindow().platform === "macos"; } catch { return true; } })();
 const shortcut = (key) => (MAC ? `⌘${key}` : `Ctrl+${key}`);
@@ -468,8 +514,21 @@ export default class Chat extends View {
     } catch {}
 
     cx.spawn(async (cx) => {
-      await fs.mkdir(`${appHome()}/${CACHE}`, { recursive: true }).catch(() => {});
-      await exec("find", [`${appHome()}/${CACHE}`, "-mtime", "+7", "-type", "f", "-delete"]).catch(() => {});
+      const cacheRoot = `${appHome()}/${CACHE}`;
+      await fs.mkdir(cacheRoot, { recursive: true }).catch(() => {});
+      // 使用跨平台 fs 递归清理超过 7 天的缓存文件，避免 Windows 下误调 system32/find.exe
+      const cutoff = Date.now() - 7 * 86400 * 1000;
+      const prune = async (dir) => {
+        const names = await fs.readdir(dir).catch(() => []);
+        for (const name of names) {
+          const full = `${dir}/${name}`;
+          const st = await fs.stat(full).catch(() => null);
+          if (!st) continue;
+          if (st.isDirectory?.()) await prune(full);
+          else if ((st.mtimeMs ?? 0) > 0 && st.mtimeMs < cutoff) await fs.unlink(full).catch(() => {});
+        }
+      };
+      await prune(cacheRoot).catch(() => {});
     });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -1269,9 +1328,38 @@ export default class Chat extends View {
       if (this.listing) return;
       this.listing = true;
       cx.spawn(async (cx) => {
-        const r = await exec("sh", ["-c", `cd "$1" 2>/dev/null || exit 0
-          { git ls-files -co --exclude-standard 2>/dev/null || find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sed 's|^./||'; } | head -20000`, "sh", folder], { on: machineOf(this.term) }).catch(() => ({ stdout: "" }));
-        const files = r.stdout.split("\n").filter(Boolean);
+        const on = machineOf(this.term);
+        let stdout = "";
+        if (!on && IS_WIN()) {
+          // Windows 本地直接调用 git ls-files，非 git 目录回退到 Python 遍历，不依赖 sh/find/head
+          const g = await exec("git", ["ls-files", "-co", "--exclude-standard"], { cwd: folder }).catch(() => null);
+          if (g && g.code === 0) {
+            stdout = g.stdout;
+          } else {
+            // 避免行首出现 import（测试加载器会用正则剥离行首 import 语句）
+            const walkPy = [
+              'os, sys = __import__("os"), __import__("sys")',
+              'if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(encoding="utf-8", errors="replace")',
+              'root = sys.argv[1]',
+              'if not os.path.isdir(root): sys.exit(0)',
+              'count = 0',
+              'for dp, dn, fn in os.walk(root):',
+              '    dn[:] = [d for d in dn if d not in ("node_modules", ".git")]',
+              '    for f in fn:',
+              '        rel = os.path.relpath(os.path.join(dp, f), root).replace("\\\\", "/")',
+              '        print(rel)',
+              '        count += 1',
+              '        if count >= 20000: sys.exit(0)',
+            ].join("\n");
+            const w = await runPyLocal(["-c", walkPy, folder]).catch(() => ({ stdout: "" }));
+            stdout = w?.stdout ?? "";
+          }
+        } else {
+          const r = await exec("sh", ["-c", `cd "$1" 2>/dev/null || exit 0
+          { git ls-files -co --exclude-standard 2>/dev/null || find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sed 's|^./||'; } | head -20000`, "sh", folder], { on }).catch(() => ({ stdout: "" }));
+          stdout = r?.stdout ?? "";
+        }
+        const files = stdout.split(/\r?\n/).filter(Boolean).slice(0, 20000);
         const dirs = new Set();
         for (const f of files) { const parts = f.split("/"); for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/") + "/"); }
         this.fileList = { folder, at: Date.now(), paths: [...dirs, ...files] };
@@ -1607,7 +1695,25 @@ export default class Chat extends View {
     const on = machineOf(this.term);
     const say = (text) => (_e, cx) => { this.deliverCommand(text, cx); this.openPanel(text, cx, true); cx.notify(); };
     const edit = (file, title) => () => this.editFile(file, title, on);
+    const localWin = !on && IS_WIN();
+    const readHomeFile = async (rel) => {
+      if (!on) {
+        const text = await readTextFile(`${home()}/${rel}`).catch(() => null);
+        if (text != null) return text;
+      }
+      if (localWin) return "";
+      const r = await exec("sh", ["-c", 'cat "$HOME/$1" 2>/dev/null', "sh", rel], { on }).catch(() => ({ stdout: "" }));
+      return r?.stdout ?? "";
+    };
     const sizes = async (files) => {
+      if (!on) {
+        const out = {};
+        for (const f of files) {
+          const st = await fs.stat(f).catch(() => null);
+          if (st && !st.isDirectory?.() && Number.isFinite(st.size)) out[f] = String(st.size);
+        }
+        return out;
+      }
       const r = await exec("sh", ["-c", 'for f; do [ -f "$f" ] && printf "%s\\t%s\\n" "$f" "$(wc -c < "$f" | tr -d " ")"; done; true', "sh", ...files], { on });
       return Object.fromEntries(r.stdout.split("\n").filter(Boolean).map((l) => l.split("\t")));
     };
@@ -1615,7 +1721,19 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       try {
         const H = on ? ((await exec("sh", ["-c", 'printf "%s" "$HOME"'], { on }).catch(() => null))?.stdout || home()) : home();
-        const ancestors = (f) => { const out = []; let d = f; while (d && d !== "/" && d.startsWith(H) && d !== H) { out.push(d); d = d.replace(/\/[^/]+$/, ""); } return out.reverse(); };
+        // 修复 Windows 反斜杠路径下只匹配正斜杠导致死循环的问题
+        const ancestors = (f) => {
+          const out = [];
+          const nh = normPathCmp(H).replace(/\/+$/, "");
+          let d = String(f ?? "").replace(/[\\/]+$/, "");
+          while (d && d !== "/" && normPathCmp(d) !== nh && normPathCmp(d).startsWith(nh + "/")) {
+            out.push(d);
+            const next = d.replace(/[\\/][^\\/]+$/, "");
+            if (next === d) break;
+            d = next;
+          }
+          return out.reverse();
+        };
         if (what === "memory") {
           const files = kind === "codex"
             ? [[`${H}/.codex/AGENTS.md`, "Global"], ...ancestors(folder).flatMap((d) => [[`${d}/AGENTS.md`, d === folder ? "This project" : "Parent folder"], [`${d}/AGENTS.override.md`, "Override"]])]
@@ -1624,7 +1742,8 @@ export default class Chat extends View {
               : [[`${H}/.claude/CLAUDE.md`, "Your memory"], ...ancestors(folder).flatMap((d) => [[`${d}/CLAUDE.md`, d === folder ? "This project" : "Parent folder"], [`${d}/.claude/CLAUDE.md`, "This project"], [`${d}/CLAUDE.local.md`, "Local (not shared)"]]),
                 [`${H}/.claude/projects/${folder.replace(/[^A-Za-z0-9-]/g, "-")}/memory/MEMORY.md`, "Auto memory"]];
           const have = await sizes(files.map(([f]) => f));
-          e.sections = [{ rows: files.filter(([f]) => have[f]).map(([f, label]) => ({ label, detail: f.replace(H, "~"), status: kb(Number(have[f])), actions: [["Open", edit(f, label)]] })) }];
+          const displayRel = (f) => (normPathCmp(f).startsWith(normPathCmp(H).replace(/\/+$/, "") + "/") ? "~" + f.slice(H.replace(/[\\/]+$/, "").length) : f.replace(H, "~"));
+          e.sections = [{ rows: files.filter(([f]) => have[f]).map(([f, label]) => ({ label, detail: displayRel(f), status: kb(Number(have[f])), actions: [["Open", edit(f, label)]] })) }];
           if (!e.sections[0].rows.length) e.note = "No memory files yet.";
           const main = `${folder}/${kind === "codex" ? "AGENTS.md" : kind === "agy" ? "GEMINI.md" : "CLAUDE.md"}`;
           if (!have[main]) e.buttons.push(["New project memory", edit(main, "This project")]);
@@ -1633,9 +1752,9 @@ export default class Chat extends View {
           let hooks = [];
           if (kind === "codex") hooks = ((await codexCalls(folder, [["hooks/list", {}]], on))[0]?.data ?? []).flatMap((x) => x.hooks ?? []);
           else if (kind === "agy") {
-            const raw = await exec("sh", ["-c", 'cat "$HOME/.gemini/config/hooks.json" 2>/dev/null'], { on });
+            const raw = await readHomeFile(".gemini/config/hooks.json");
             try {
-              const parsed = JSON.parse(raw.stdout);
+              const parsed = JSON.parse(raw);
               for (const [ev, list] of Object.entries(parsed?.hooks ?? parsed ?? {})) {
                 if (Array.isArray(list)) for (const h of list) hooks.push({ event: ev, ...h });
               }
@@ -1655,9 +1774,9 @@ export default class Chat extends View {
               status: m.authStatus === "notLoggedIn" ? "needs login" : m.runtimeStatus ?? "",
               actions: m.authStatus === "notLoggedIn" ? [["Log in", say(`/mcp login ${m.name}`)]] : [] })) }];
           } else if (kind === "agy") {
-            const raw = await exec("sh", ["-c", 'cat "$HOME/.gemini/config/mcp_config.json" 2>/dev/null'], { on });
+            const raw = await readHomeFile(".gemini/config/mcp_config.json");
             let servers = {};
-            try { servers = JSON.parse(raw.stdout)?.mcpServers ?? {}; } catch {}
+            try { servers = JSON.parse(raw)?.mcpServers ?? {}; } catch {}
             e.sections = [{ rows: Object.entries(servers).map(([k, v]) => ({
               label: k,
               detail: [v?.command, ...(v?.args ?? []), v?.url ?? v?.httpUrl].filter(Boolean).join(" "),
@@ -1692,9 +1811,9 @@ export default class Chat extends View {
             e.buttons.push(["Browse plugins", say("/plugins")]);
           } else {
             const [st] = await control(folder, null, [{ subtype: "get_settings" }], { on });
-            const raw = await exec("sh", ["-c", 'cat "$HOME/.claude/plugins/installed_plugins.json" 2>/dev/null'], { on });
+            const raw = await readHomeFile(".claude/plugins/installed_plugins.json");
             let installed = {};
-            try { installed = JSON.parse(raw.stdout).plugins ?? {}; } catch {}
+            try { installed = JSON.parse(raw).plugins ?? {}; } catch {}
             const enabled = st?.effective?.enabledPlugins ?? {};
             e.sections = [{ rows: Object.entries(installed).map(([id, v]) => ({ label: id.split("@")[0], detail: `${id.split("@")[1] ?? ""}${v?.[0]?.version ? ` · ${v[0].version}` : ""}`,
               status: enabled[id] === false ? "off" : "on" })) }];
@@ -1708,9 +1827,9 @@ export default class Chat extends View {
             e.sections = [{ rows: Object.entries(c).filter(([, v]) => v != null && !(typeof v === "object" && !Object.keys(v).length)).map(([k, v]) => ({ label: k, detail: show(v) })) }];
             e.buttons.push(["Edit config.toml", edit(`${H}/.codex/config.toml`, "Codex settings")], ["Open in terminal", say("/settings")]);
           } else if (kind === "agy") {
-            const raw = await exec("sh", ["-c", 'cat "$HOME/.gemini/antigravity-cli/settings.json" 2>/dev/null'], { on });
+            const raw = await readHomeFile(".gemini/antigravity-cli/settings.json");
             let c = {};
-            try { c = JSON.parse(raw.stdout); } catch {}
+            try { c = JSON.parse(raw); } catch {}
             e.sections = [{ rows: Object.entries(c).filter(([, v]) => v != null).map(([k, v]) => ({ label: k, detail: show(v) })) }];
             e.buttons.push(["Edit settings.json", edit(`${H}/.gemini/antigravity-cli/settings.json`, "Antigravity settings")], ["Open in terminal", say("/config")]);
           } else {
@@ -2169,9 +2288,28 @@ export default class Chat extends View {
             catch (error) { if (kind !== "codex") throw error; }
           }
           if (kind === "codex") {
-            // PID alone can be reused after an exit/reboot. Match its start
-            // time too before restoring a binding after mod/app reload.
-            const started = await exec("ps", ["-p", String(term.foreground.pid), "-o", "lstart="], { on: machineOf(term.address) });
+            // 校验进程启动时间防止 PID 复用：Windows 本地使用 Win32 GetProcessTimes，远程或类 Unix 使用 ps
+            const onMachine = machineOf(term.address);
+            let started;
+            if (!onMachine && IS_WIN()) {
+              // 避免行首出现 import（测试加载器会用正则剥离行首 import 语句）
+              const winStartPy = [
+                'ctypes, sys = __import__("ctypes"), __import__("sys")',
+                'wt = __import__("ctypes.wintypes", fromlist=["FILETIME"])',
+                'k32 = ctypes.windll.kernel32',
+                'h = k32.OpenProcess(0x1000, False, int(sys.argv[1]))',
+                'if not h: sys.exit(1)',
+                'try:',
+                '    ct, et, kt, ut = wt.FILETIME(), wt.FILETIME(), wt.FILETIME(), wt.FILETIME()',
+                '    if not k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)): sys.exit(1)',
+                '    print((ct.dwHighDateTime << 32) | ct.dwLowDateTime)',
+                'finally:',
+                '    k32.CloseHandle(h)',
+              ].join("\n");
+              started = await runPyLocal(["-c", winStartPy, String(term.foreground.pid)]);
+            } else {
+              started = await exec("ps", ["-p", String(term.foreground.pid), "-o", "lstart="], { on: onMachine });
+            }
             if (started.code !== 0 || !started.stdout.trim()) throw new Error("Could not verify the Codex process");
             const process = `${term.foreground.pid}:${started.stdout.trim()}`;
             const key = bindingKey(this.owner, this.terminalId);
@@ -2404,7 +2542,8 @@ export default class Chat extends View {
     this.historyTail = tail;
     const tailState = { gen, tail, kind, ready: false, chain: Promise.resolve() };
     this.activeTail = tailState;
-    const dir = file.slice(0, file.lastIndexOf("/"));
+    const sep = Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\"));
+    const dir = sep > 0 ? file.slice(0, sep) : file;
     const waitForChange = folderPoll(watchFolder, cx.timer, dir);
     cx.spawn(async (cx) => {
       try {
@@ -3033,17 +3172,21 @@ export default class Chat extends View {
         const base = (img.path ?? "").split(/[\\/]/).pop() ?? "";
         const ext = img.ext ?? (base.includes(".") ? base.split(".").pop().toLowerCase() : "png");
         let rel = `${CACHE}/${img.ref}.${ext}`, abs = `${appHome()}/${rel}`;
+        const normCache = cacheDir.replace(/\\/g, "/");
+        const normImg = (img.path ?? "").replace(/\\/g, "/");
         if (img.data) {
           await fs.writeFile(abs, Buffer.from(img.data, "base64"));
-        } else if (!on && img.path && img.path.startsWith(`${cacheDir}/`)) {
+        } else if (!on && img.path && normImg.toLowerCase().startsWith(`${normCache.toLowerCase()}/`)) {
           abs = img.path;
-          rel = img.path.slice(appHome().length + 1);
+          rel = normImg.slice(appHome().replace(/\\/g, "/").length + 1);
         } else if (on) {
           const result = await exec("sh", ["-c", 'base64 < "$1"', "sh", img.path], { on });
           if (result.code !== 0) throw new Error("copy failed");
           await fs.writeFile(abs, Buffer.from(result.stdout, "base64"));
-        } else if ((await exec("cp", [img.path, abs])).code !== 0) {
-          throw new Error("copy failed");
+        } else {
+          // 使用原生 fs 复制图片到本地缓存，避免 Windows 下缺少 cp 命令
+          if (typeof fs.copyFile === "function") await fs.copyFile(img.path, abs);
+          else await fs.writeFile(abs, await fs.readFile(img.path));
         }
         const { w, h } = (await imageSize(abs)) ?? { w: 640, h: 480 };
         this.images[img.ref] = { rel, abs, w, h, name: img.name || base || "Image" };
@@ -3220,7 +3363,7 @@ export default class Chat extends View {
         const spec = { folder, machine: machine ?? "", argv: launchArgv(kind, model, effort), ...(task ? { task } : {}) };
         const extra = { started: true, model, effort };
         if (!presentationLayoutReady(layout())) throw new Error("Select the updated Chat layout first");
-        const r = await exec("python3", ["-c", NEW_SPACE, JSON.stringify(spec), JSON.stringify(layout()), JSON.stringify(extra)]);
+        const r = await runPyLocal(["-c", NEW_SPACE, JSON.stringify(spec), JSON.stringify(layout()), JSON.stringify(extra)]);
         if (r.code !== 0) throw new Error(r.stderr.trim() || "Couldn't start the chat");
         closeOverlay(props().overlay);
       } catch (e) {
@@ -3333,20 +3476,36 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       await fs.mkdir(`${appHome()}/${CACHE}/files`, { recursive: true }).catch(() => {});
       for (const src of paths) {
-        const cleanSrc = String(src ?? "").replace(/\/+$/, "");
+        const cleanSrc = String(src ?? "").replace(/[\\/]+$/, "");
         if (!cleanSrc) continue;
         const name = cleanSrc.split(/[\\/]/).pop() || "file";
         const path = `${appHome()}/${CACHE}/files/${Date.now()}-${name}`;
-        if ((await exec("cp", ["-R", cleanSrc, path])).code !== 0) { this.error = `Couldn't attach ${name}`; continue; }
-        let bytes = null, isDir = false;
-        const meta = await exec("sh", ["-c", 'if [ -d "$1" ]; then printf "dir"; elif [ -f "$1" ]; then printf "file %s" "$(wc -c < "$1" | tr -d " ")"; fi', "sh", path]).catch(() => null);
-        if (meta?.code === 0 && meta.stdout) {
-          const out = meta.stdout.trim();
-          if (out === "dir") isDir = true;
-          else if (out.startsWith("file ")) {
-            const n = Number(out.slice(5));
-            if (Number.isFinite(n)) bytes = n;
+        let copied = false;
+        // 跨平台复制附件（兼容文件与文件夹，避免 Windows 依赖 cp/sh/wc）
+        try {
+          const srcSt = await fs.stat(cleanSrc).catch(() => null);
+          if (srcSt?.isDirectory?.()) {
+            if (typeof fs.cp === "function") {
+              await fs.cp(cleanSrc, path, { recursive: true });
+              copied = true;
+            } else {
+              const r = await runPyLocal(["-c", "import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2])", cleanSrc, path]).catch(() => ({ code: 1 }));
+              copied = r.code === 0;
+            }
+          } else if (typeof fs.copyFile === "function") {
+            await fs.copyFile(cleanSrc, path);
+            copied = true;
+          } else {
+            await fs.writeFile(path, await fs.readFile(cleanSrc));
+            copied = true;
           }
+        } catch {}
+        if (!copied) { this.error = `Couldn't attach ${name}`; continue; }
+        let bytes = null, isDir = false;
+        const dstSt = await fs.stat(path).catch(() => null);
+        if (dstSt) {
+          if (dstSt.isDirectory?.()) isDir = true;
+          else if (Number.isFinite(dstSt.size)) bytes = dstSt.size;
         }
         const a = { path, name, bytes, isDir, image: !isDir && IMAGE_EXT.test(name) ? { path, name } : null };
         if (a.image) this.cache(a.image, cx, null);

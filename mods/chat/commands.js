@@ -1,7 +1,15 @@
 // The / menu: which commands an agent takes, as its own menu lists them.
-import { exec } from "herdr";
+import { exec, home, window as appWindow } from "herdr";
+import * as fs from "fs/promises";
 import { claudeInfo, codexCalls } from "./sdk.js";
 import { AGY_MODELS } from "./models.js";
+
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
 
 // Claude Code's built-in commands, as its app describes them (2.1.311). The
 // ones it only runs outside the terminal come from \`claude -p\` below too.
@@ -254,9 +262,32 @@ const CODEX_HOST = {
   diff: { action: "diff" }, copy: { action: "copy" },
 };
 
+async function readLocalCodexPrompts() {
+  if (typeof home !== "function" || typeof fs?.readdir !== "function") return [];
+  const dir = `${home()}/.codex/prompts`;
+  const names = await fs.readdir(dir).catch(() => []);
+  const out = [];
+  for (const name of names) {
+    if (!name.endsWith(".md")) continue;
+    const text = await fs.readFile(`${dir}/${name}`, "utf8").catch(() => null);
+    if (text == null) continue;
+    const head = text.split(/\r?\n/).slice(0, 20).join("\n");
+    out.push([name.slice(0, -3), head]);
+  }
+  return out;
+}
+
 async function codexCommands(folder, on) {
-  const [r, [models]] = await Promise.all([
-    sh('for f in "$HOME"/.codex/prompts/*.md; do [ -f "$f" ] && { printf "\\036%s\\n" "$(basename "$f" .md)"; head -n 20 "$f"; }; done; true', [], on),
+  const localWin = !on && isLocalWin();
+  const [promptEntries, [models]] = await Promise.all([
+    localWin
+      ? readLocalCodexPrompts()
+      : sh('for f in "$HOME"/.codex/prompts/*.md; do [ -f "$f" ] && { printf "\\036%s\\n" "$(basename "$f" .md)"; head -n 20 "$f"; }; done; true', [], on)
+          .then((r) => r.stdout.split("\x1e").slice(1).map((part) => {
+            const nl = part.indexOf("\n");
+            return [nl < 0 ? part : part.slice(0, nl), nl < 0 ? "" : part.slice(nl + 1)];
+          }))
+          .catch(() => []),
     codexCalls(folder, [["model/list", {}]], on).catch(() => [null]),
   ]);
   const list = CODEX.map((c) => {
@@ -264,9 +295,9 @@ async function codexCommands(folder, on) {
     return { ...entry(c), desc: host?.desc ?? c[1], hint: host?.hint ?? c[2] ?? "", aliases: [...(c[3] ?? []), ...(host?.aliases ?? [])],
       kind: host ? "app" : "harness", action: host?.action ?? null, picker: CODEX_PICKERS.has(c[0]) };
   });
-  for (const part of r.stdout.split("\x1e").slice(1)) {
-    const nl = part.indexOf("\n"), fm = front(part.slice(nl + 1));
-    list.push({ ...entry([`prompts:${part.slice(0, nl)}`, fm.desc, fm.hint]), kind: "skill" });
+  for (const [name, body] of promptEntries) {
+    const fm = front(body);
+    list.push({ ...entry([`prompts:${name}`, fm.desc, fm.hint]), kind: "skill" });
   }
   const catalog = (models?.data ?? []).filter((m) => !m.hidden).map((m) => ({
     id: m.model, name: m.displayName ?? m.model, desc: m.description ?? "", efforts: (m.supportedReasoningEfforts ?? []).map((e) => e.reasoningEffort),
@@ -328,9 +359,40 @@ const AGY_HOST = {
   copy: { action: "copy" },
 };
 
+async function readLocalAgySkills(folder) {
+  if (typeof home !== "function" || typeof fs?.readdir !== "function") return [];
+  const h = home();
+  const roots = [
+    `${h}/.gemini/config/skills`,
+    ...(folder ? [`${folder}/.gemini/skills`] : []),
+    `${h}/.gemini/antigravity-cli/skills`,
+    `${h}/.gemini/antigravity-cli/builtin/skills`,
+    `${h}/.gemini/skills`,
+    `${h}/.agents/skills`,
+    ...(folder ? [`${folder}/.agents/skills`, `${folder}/.agent/skills`] : []),
+  ];
+  const entries = [];
+  for (const root of roots) {
+    const dirs = await fs.readdir(root).catch(() => []);
+    for (const dirName of dirs) {
+      let text = await fs.readFile(`${root}/${dirName}/SKILL.md`, "utf8").catch(() => null);
+      if (text == null) text = await fs.readFile(`${root}/${dirName}/skill.md`, "utf8").catch(() => null);
+      if (text == null) continue;
+      const body = text.split(/\r?\n/).slice(0, 25).join("\n");
+      entries.push([dirName, body]);
+    }
+  }
+  return entries;
+}
+
 async function agyCommands(folder, on) {
-  const script = `
-for root in "$HOME/.gemini/config/skills" "$1/.gemini/skills" "$HOME/.gemini/antigravity-cli/skills" "$HOME/.gemini/antigravity-cli/builtin/skills" "$HOME/.gemini/skills" "$1/.agents/skills" "$1/.agent/skills"; do
+  const localWin = !on && isLocalWin();
+  let skillParts = [];
+  if (localWin) {
+    skillParts = await readLocalAgySkills(folder);
+  } else {
+    const script = `
+for root in "$HOME/.gemini/config/skills" "$1/.gemini/skills" "$HOME/.gemini/antigravity-cli/skills" "$HOME/.gemini/antigravity-cli/builtin/skills" "$HOME/.gemini/skills" "$HOME/.agents/skills" "$1/.agents/skills" "$1/.agent/skills"; do
   [ -d "$root" ] || continue
   for f in "$root"/*/SKILL.md "$root"/*/skill.md; do
     [ -f "$f" ] || continue
@@ -338,7 +400,12 @@ for root in "$HOME/.gemini/config/skills" "$1/.gemini/skills" "$HOME/.gemini/ant
     head -n 25 "$f"
   done
 done; true`;
-  const r = await sh(script, [folder ?? ""], on).catch(() => ({ stdout: "" }));
+    const r = await sh(script, [folder ?? ""], on).catch(() => ({ stdout: "" }));
+    skillParts = (r.stdout ?? "").split("\x1e").slice(1).map((part) => {
+      const nl = part.indexOf("\n");
+      return [(nl < 0 ? part : part.slice(0, nl)).trim(), nl < 0 ? "" : part.slice(nl + 1)];
+    });
+  }
   const have = new Set();
   const list = AGY.map((c) => {
     have.add(c[0]);
@@ -353,12 +420,10 @@ done; true`;
       picker: AGY_PICKERS.has(c[0]),
     };
   });
-  for (const part of (r.stdout ?? "").split("\x1e").slice(1)) {
-    const nl = part.indexOf("\n");
-    const dirName = (nl < 0 ? part : part.slice(0, nl)).trim();
-    const body = nl < 0 ? "" : part.slice(nl + 1);
-    const fm = front(body);
-    const nameMatch = /^name:[ \t]*(.+)$/m.exec(/^---\n([\s\S]*?)\n---/.exec(body)?.[1] ?? "");
+  for (const [dirName, body] of skillParts) {
+    const normBody = body.replace(/\r\n/g, "\n");
+    const fm = front(normBody);
+    const nameMatch = /^name:[ \t]*(.+)$/m.exec(/^---\n([\s\S]*?)\n---/.exec(normBody)?.[1] ?? "");
     const skillName = (nameMatch?.[1]?.trim()?.replace(/^(["'])(.*)\1$/, "$2") || dirName).trim();
     if (!skillName || have.has(skillName)) continue;
     have.add(skillName);

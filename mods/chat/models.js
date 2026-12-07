@@ -1,8 +1,16 @@
 // Models and effort levels for Claude Code, Codex, and Antigravity (agy):
 // what can be picked, how to start an agent with them, and how to switch a running one.
-import { exec, hc } from "herdr";
+import { exec, hc, home, readTextFile, window as appWindow } from "herdr";
+import * as fs from "fs/promises";
 import { CODEX_TITLE_CONFIG } from "./title.js";
 import { parseAgyModel } from "./parse.js";
+
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
 
 export const CLAUDE_MODELS = [
   { id: "claude-opus-5-5", name: "Opus 5.5", alias: "opus" },
@@ -65,15 +73,24 @@ export function agyModelId(model, effort, models = AGY_MODELS) {
   return model;
 }
 
-const cat = async (path, on) =>
-  (await exec("sh", ["-c", 'cat "$HOME/$1" 2>/dev/null', "sh", path], { on })).stdout;
+// 读取用户主目录下的配置文件：本地优先使用原生 readTextFile，避免依赖 sh/cat
+const cat = async (path, on) => {
+  if (!on && typeof readTextFile === "function" && typeof home === "function") {
+    const text = await readTextFile(`${home()}/${path}`).catch(() => null);
+    if (text != null) return text;
+  }
+  return (await exec("sh", ["-c", 'cat "$HOME/$1" 2>/dev/null', "sh", path], { on }).catch(() => ({ stdout: "" }))).stdout;
+};
 
 // { models: [{ id, name, efforts }], model, effort }: the choices and the defaults.
 export async function catalog(kind, on) {
   if (kind === "agy") {
+    const agyModelsCmd = !on && isLocalWin()
+      ? exec("agy", ["models"], { timeout: 10000 }).catch(() => ({ stdout: "" }))
+      : exec("sh", ["-c", 'agy models 2>/dev/null'], { on, timeout: 10000 }).catch(() => ({ stdout: "" }));
     const [settingsRaw, modelsRes] = await Promise.all([
       cat(".gemini/antigravity-cli/settings.json", on).catch(() => ""),
-      exec("sh", ["-c", 'agy models 2>/dev/null'], { on, timeout: 10000 }).catch(() => ({ stdout: "" })),
+      agyModelsCmd,
     ]);
     let s = {};
     try { s = JSON.parse(settingsRaw); } catch {}
@@ -156,6 +173,21 @@ export async function switchModel(term, kind, model, effort, on, sleep) {
       return;
     }
     if (effort) return send(`/effort ${effort}`);
+    return;
+  }
+  // 本地 Windows 直接通过 fs 备份和恢复 ~/.claude/settings.json，避免依赖 sh/cp/mv
+  if (!on && isLocalWin() && typeof home === "function" && typeof fs?.readFile === "function") {
+    const filePath = `${home()}/.claude/settings.json`;
+    let saved = null;
+    let existed = false;
+    try { saved = await fs.readFile(filePath, "utf8"); existed = true; } catch {}
+    try {
+      if (model) { await send(`/model ${model}`); await sleep(1200); }
+      if (effort) { await send(`/effort ${effort}`); await sleep(1200); }
+    } finally {
+      if (existed) await fs.writeFile(filePath, saved, "utf8").catch(() => {});
+      else await fs.unlink(filePath).catch(() => {});
+    }
     return;
   }
   const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

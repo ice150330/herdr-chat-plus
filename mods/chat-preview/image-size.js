@@ -1,7 +1,6 @@
-import { exec } from "herdr";
+import { exec, home, window as appWindow } from "herdr";
 
-// An image's pixel size from its header (PNG, JPEG, GIF, WebP), with nothing
-// to install: { w, h }, or null.
+// 从图片文件头解析像素尺寸（PNG、JPEG、GIF、WebP），无需第三方依赖。
 const SIZE = `
 import re, struct, subprocess, sys
 try: b = open(sys.argv[1], "rb").read(262144)
@@ -21,18 +20,37 @@ if b[:2] == b"\\xff\\xd8":
         m = b[i + 1]
         if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC): h, w = struct.unpack(">HH", b[i + 5:i + 9]); out(w, h)
         i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
-try:
-    s = subprocess.check_output(["sips", "-g", "pixelWidth", "-g", "pixelHeight", sys.argv[1]], stderr=subprocess.DEVNULL, text=True)
-    mw = re.search(r"pixelWidth:\\s*(\\d+)", s)
-    mh = re.search(r"pixelHeight:\\s*(\\d+)", s)
-    if mw and mh: out(int(mw.group(1)), int(mh.group(1)))
-except Exception:
-    pass
+if sys.platform == "darwin":
+    try:
+        s = subprocess.check_output(["sips", "-g", "pixelWidth", "-g", "pixelHeight", sys.argv[1]], stderr=subprocess.DEVNULL, text=True)
+        mw = re.search(r"pixelWidth:\\s*(\\d+)", s)
+        mh = re.search(r"pixelHeight:\\s*(\\d+)", s)
+        if mw and mh: out(int(mw.group(1)), int(mh.group(1)))
+    except Exception:
+        pass
 sys.exit(1)
 `;
 
+function isLocalWindows() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
 export async function imageSize(path) {
-  const r = await exec("python3", ["-c", SIZE, path]);
-  const [w, h] = r.stdout.trim().split(" ").map(Number);
+  const args = ["-c", SIZE, path];
+  const candidates = isLocalWindows()
+    ? [["python", args], ["py", ["-3", ...args]], ["python3", args]]
+    : [["python3", args], ["python", args]];
+  let r = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const res = await exec(cmd, cmdArgs);
+      r = res;
+      if (res.code !== 9009 && res.code !== 127) break;
+    } catch {}
+  }
+  const [w, h] = (r?.stdout ?? "").trim().split(" ").map(Number);
   return w > 0 && h > 0 ? { w, h } : null;
 }

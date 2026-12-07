@@ -15,7 +15,7 @@ function find(node, id) {
 // Claude Code or Codex (and Antigravity): the agents the chat mod can show.
 function isAgent(pane) {
   const term = pane.terminal && terminals().find((x) => x.address === pane.terminal);
-  const argv0 = term?.argv?.[0]?.split("/").pop() ?? "";
+  const argv0 = term?.argv?.[0]?.split(/[\\/]/).pop() ?? "";
   const what = `${term?.report?.app ?? ""} ${term?.foreground?.name ?? ""} ${term?.program?.key ?? ""} ${argv0}`.toLowerCase();
   return what.includes("claude") || what.includes("codex") || /\b(agy|antigravity)\b/.test(what);
 }

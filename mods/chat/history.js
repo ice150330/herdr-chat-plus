@@ -1,9 +1,36 @@
-import { exec } from "herdr";
+import { exec, home, window as appWindow } from "herdr";
+
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
+async function runPy(args, options = {}) {
+  const localWin = !options?.on && isLocalWin();
+  const candidates = localWin
+    ? [["python", args], ["py", ["-3", ...args]], ["python3", args]]
+    : [["python3", args], ["python", args]];
+  let lastResult = null, lastError = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const r = await exec(cmd, cmdArgs, options);
+      lastResult = r;
+      if (r.code !== 9009 && r.code !== 127) return r;
+      if (r.stdout && r.stdout.trim()) return r;
+    } catch (err) { lastError = err; }
+  }
+  if (lastResult) return lastResult;
+  throw lastError ?? new Error("Python runtime not found");
+}
 
 // Resolve inherited history on the machine that owns the terminal. Byte bounds
 // come from Codex metadata and apply before decoding JSONL records.
 export const HISTORY_PY = `
 import json, pathlib, sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 codex_home = pathlib.Path.home() / ".codex"
 roots = [p for p in (codex_home / "sessions", codex_home / "archived_sessions") if p.exists()]
 limit = int(sys.argv[2]) if len(sys.argv) > 2 else 4 * 1024 * 1024
@@ -139,7 +166,7 @@ export async function inheritedHistory(file, on, bytes = 4 * 1024 * 1024) {
   while (remaining > 0) {
     const step = Math.min(remaining, HISTORY_WINDOW);
     const args = skip > 0 ? ["-c", HISTORY_PY, file, String(step), String(skip)] : ["-c", HISTORY_PY, file, String(step)];
-    const result = await exec("python3", args, { on, timeout: 60000 });
+    const result = await runPy(args, { on, timeout: 60000 });
     if (result.code !== 0) throw new Error(result.stderr.trim() || "Could not read inherited conversation");
     const page = JSON.parse(result.stdout);
     if (skip === 0) leafOffset = page.offset;

@@ -1,12 +1,39 @@
-import { exec } from "herdr";
+import { exec, home, window as appWindow } from "herdr";
 import { HISTORY_PY } from "./history.js";
 import { machineOf } from "./source.js";
 import { codexTitleIdentity } from "./title.js";
 
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
+async function runPy(args, options = {}) {
+  const localWin = !options?.on && isLocalWin();
+  const candidates = localWin
+    ? [["python", args], ["py", ["-3", ...args]], ["python3", args]]
+    : [["python3", args], ["python", args]];
+  let lastResult = null, lastError = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const r = await exec(cmd, cmdArgs, options);
+      lastResult = r;
+      if (r.code !== 9009 && r.code !== 127) return r;
+      if (r.stdout && r.stdout.trim()) return r;
+    } catch (err) { lastError = err; }
+  }
+  if (lastResult) return lastResult;
+  throw lastError ?? new Error("Python runtime not found");
+}
+
 // Match only structured conversation bodies, never tool output. Shared fork
 // history is deliberately present in every candidate so it cannot break ties.
 export const SESSION_PY = `
-import json, pathlib, sys, re, io, contextlib
+import json, os, pathlib, sys, re, io, contextlib
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 screen, cwd, hint, history, *extra = json.loads(sys.argv[1])
 identity = extra[0] if extra else None
 previous = extra[1] if len(extra) > 1 else None
@@ -17,7 +44,7 @@ def primary(meta):
     return (bool(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", meta.get("id", "")))
             and not meta.get("parent_thread_id") and not isinstance(meta.get("source"), dict))
 def read_meta(path):
-    with pathlib.Path(path).open() as stream:
+    with pathlib.Path(path).open(encoding="utf-8", errors="replace") as stream:
         item = json.loads(stream.readline())
     return item.get("payload", {}) if item.get("type") == "session_meta" else {}
 try:
@@ -51,6 +78,10 @@ if identity:
 def norm(s):
     s = re.sub(r"\\x1b\\[[0-?]*[ -/]*[@-~]", "", s)
     return re.sub(r"[\\W_]+", "", s).casefold()
+def same_cwd(a, b):
+    if a == b: return True
+    if not a or not b: return False
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 found = []
 all_sessions = []
 for path in root.rglob("rollout-*.jsonl"):
@@ -58,7 +89,7 @@ for path in root.rglob("rollout-*.jsonl"):
         meta = read_meta(path)
         if not primary(meta): continue
         all_sessions.append((str(path), meta.get("id")))
-        if meta.get("cwd") == cwd: found.append((str(path), meta.get("id")))
+        if same_cwd(meta.get("cwd"), cwd): found.append((str(path), meta.get("id")))
     except Exception: pass
 # Only a visible status panel can provide an exact identity. UUIDs in ordinary
 # conversation text, command examples or scrollback are not identity evidence.
@@ -113,7 +144,7 @@ emit(file=file,evidence="text" if file else "ambiguous")
 `;
 
 export async function resolveSession(term, screen, hint, previous = null) {
-  const result = await exec("python3", ["-c", SESSION_PY, JSON.stringify([screen, term.foreground?.cwd ?? "", hint, HISTORY_PY, codexTitleIdentity(term), previous])], { on: machineOf(term.address), timeout: 30000 });
+  const result = await runPy(["-c", SESSION_PY, JSON.stringify([screen, term.foreground?.cwd ?? "", hint, HISTORY_PY, codexTitleIdentity(term), previous])], { on: machineOf(term.address), timeout: 30000 });
   if (result.code !== 0) throw new Error(result.stderr.trim() || "Could not identify the conversation");
   return JSON.parse(result.stdout);
 }

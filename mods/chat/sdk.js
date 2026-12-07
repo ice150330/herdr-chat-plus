@@ -2,34 +2,66 @@
 // `claude -p` in stream-json mode, sent control requests, read for their
 // answers. With a session id it works on a read-only fork of that session,
 // so the agent in the terminal is never touched or interrupted.
-import { exec } from "herdr";
+import { exec, home, window as appWindow } from "herdr";
+
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
+async function runPy(args, options = {}) {
+  const localWin = !options?.on && isLocalWin();
+  const candidates = localWin
+    ? [["python", args], ["py", ["-3", ...args]], ["python3", args]]
+    : [["python3", args], ["python", args]];
+  let lastResult = null, lastError = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const r = await exec(cmd, cmdArgs, options);
+      lastResult = r;
+      if (r.code !== 9009 && r.code !== 127) return r;
+      if (r.stdout && r.stdout.trim()) return r;
+    } catch (err) { lastError = err; }
+  }
+  if (lastResult) return lastResult;
+  throw lastError ?? new Error("Python runtime not found");
+}
 
 // Sends each request in argv[3] (a JSON array) and prints the answers, plus
 // the newest command list Claude announced: it adds plugins' and MCP servers'
 // commands a moment after starting, so with settle > 0 it waits that long for them.
 const BIN_RESOLVER_PY = `
-import glob, os, re, shutil, subprocess
+import glob, os, re, shutil, subprocess, sys
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _home = os.path.expanduser("~")
 _ver_key = lambda s: [int(x) if x.isdigit() else x for x in re.split(r"([0-9]+)", s)]
 _extra_dirs = (
     [
-        os.path.join(_home, ".local/bin"),
+        os.path.join(_home, ".local", "bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
-        os.path.join(_home, ".volta/bin"),
-        os.path.join(_home, ".bun/bin"),
-        os.path.join(_home, ".cargo/bin"),
-        os.path.join(_home, ".asdf/shims"),
-        os.path.join(_home, ".local/share/mise/shims"),
+        os.path.join(_home, ".volta", "bin"),
+        os.path.join(_home, ".bun", "bin"),
+        os.path.join(_home, ".cargo", "bin"),
+        os.path.join(_home, ".asdf", "shims"),
+        os.path.join(_home, ".local", "share", "mise", "shims"),
+        os.path.join(os.environ.get("APPDATA", ""), "npm") if os.environ.get("APPDATA") else "",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin") if os.environ.get("LOCALAPPDATA") else "",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "herdr-core") if os.environ.get("LOCALAPPDATA") else "",
     ]
     + sorted(glob.glob(os.path.join(_home, ".nvm/versions/node/*/bin")), key=_ver_key, reverse=True)
     + sorted(glob.glob(os.path.join(_home, ".fnm/node-versions/*/installation/bin")), key=_ver_key, reverse=True)
     + sorted(glob.glob(os.path.join(_home, ".local/share/fnm/node-versions/*/installation/bin")), key=_ver_key, reverse=True)
 )
-os.environ["PATH"] = os.pathsep.join([d for d in _extra_dirs if os.path.isdir(d)] + [os.environ.get("PATH", "")])
+os.environ["PATH"] = os.pathsep.join([d for d in _extra_dirs if d and os.path.isdir(d)] + [os.environ.get("PATH", "")])
 def resolve_bin(name):
     found = shutil.which(name)
     if found: return found
+    if os.name == "nt":
+        return name
     sh = os.environ.get("SHELL") or ("/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh")
     try:
         r = subprocess.run([sh, "-lic", f"command -v {name}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
@@ -37,24 +69,43 @@ def resolve_bin(name):
         if lines and os.path.isfile(lines[-1]): return lines[-1]
     except Exception: pass
     return name
-`;
-
-const PY = `
-import json, signal, sys, threading, time, select
-${BIN_RESOLVER_PY}
-folder, sid, reqs, timeout, settle, delay = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), min(float(sys.argv[4]), 28.0), float(sys.argv[5]), float(sys.argv[6])
-args = [resolve_bin("claude"), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
-if sid: args += ["--resume", sid, "--fork-session"]
-run_cwd = folder if (folder and os.path.isdir(folder)) else None
-try:
-    p = subprocess.Popen(args, cwd=run_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
-except Exception as e:
-    print(json.dumps({"out": [{"error": str(e)} for _ in reqs], "commands": None})); sys.stdout.flush(); os._exit(0)
-def stop_proc():
+def spawn_args(args):
+    # Windows 下 .cmd/.bat 脚本需要通过 cmd.exe /c 执行
+    if os.name == "nt" and args and str(args[0]).lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/c", *args]
+    return args
+def popen_kwargs(run_cwd):
+    kw = dict(cwd=run_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace")
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kw["start_new_session"] = True
+    return kw
+def kill_tree(p):
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=5)
+            return
+        except Exception: pass
     try: os.killpg(p.pid, signal.SIGKILL)
     except Exception:
         try: p.kill()
         except Exception: pass
+`;
+
+const PY = `
+import json, queue, signal, sys, threading, time
+${BIN_RESOLVER_PY}
+folder, sid, reqs, timeout, settle, delay = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), min(float(sys.argv[4]), 28.0), float(sys.argv[5]), float(sys.argv[6])
+args = spawn_args([resolve_bin("claude"), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"])
+if sid: args += ["--resume", sid, "--fork-session"]
+run_cwd = folder if (folder and os.path.isdir(folder)) else None
+try:
+    p = subprocess.Popen(args, **popen_kwargs(run_cwd))
+except Exception as e:
+    print(json.dumps({"out": [{"error": str(e)} for _ in reqs], "commands": None})); sys.stdout.flush(); os._exit(0)
+def stop_proc():
+    kill_tree(p)
 timed_out = [False]
 def on_timeout():
     timed_out[0] = True
@@ -68,14 +119,30 @@ try:
         p.stdin.write(json.dumps({"type": "control_request", "request_id": "r%d" % i, "request": r}) + "\\n")
     p.stdin.flush()
 except Exception: pass
+# 使用后台读线程 + Queue 替代 select.select（Windows 下 select 不支持管道）
+line_q = queue.Queue()
+def _reader():
+    try:
+        for ln in p.stdout:
+            line_q.put(ln)
+    except Exception:
+        pass
+    finally:
+        line_q.put(None)
+threading.Thread(target=_reader, daemon=True).start()
 out = [None] * len(reqs)
 commands, done = None, None
 while True:
-    if done is not None:
-        left = done + settle - time.time()
-        if left <= 0 or not select.select([p.stdout], [], [], left)[0]: break
-    line = p.stdout.readline()
-    if not line: break
+    try:
+        if done is not None:
+            left = done + settle - time.time()
+            if left <= 0: break
+            line = line_q.get(timeout=left)
+        else:
+            line = line_q.get()
+    except queue.Empty:
+        break
+    if line is None: break
     try: d = json.loads(line)
     except ValueError: continue
     if d.get("type") == "system" and d.get("subtype") == "commands_changed": commands = d.get("commands")
@@ -99,7 +166,7 @@ os._exit(0)
 `;
 
 export async function control(folder, session, requests, { on = null, timeout = 45, settle = 0, delay = 0, withCommands = false } = {}) {
-  const r = await exec("python3", ["-c", PY, folder ?? "", session ?? "", JSON.stringify(requests), String(timeout), String(settle), String(delay)], { on });
+  const r = await runPy(["-c", PY, folder ?? "", session ?? "", JSON.stringify(requests), String(timeout), String(settle), String(delay)], { on });
   let res;
   try { res = JSON.parse(r.stdout.trim().split("\n").pop()); } catch { res = { out: requests.map(() => ({ error: r.stderr.trim() || "no answer" })), commands: null }; }
   return withCommands ? res : res.out;
@@ -116,7 +183,7 @@ export async function claudeInfo(folder, on) {
 // The session a Claude or Antigravity log belongs to.
 export const sessionOf = (file) =>
   /([0-9a-f-]{36})\.jsonl$/i.exec(file ?? "")?.[1]
-  ?? /\/brain\/([0-9a-f-]{36})\//i.exec(file ?? "")?.[1]
+  ?? /[\\/]brain[\\/]([0-9a-f-]{36})[\\/]/i.exec(file ?? "")?.[1]
   ?? null;
 
 // A side question about the session, with the earlier ones in this side chat.
@@ -131,12 +198,14 @@ export async function askSide(folder, session, question, history, on) {
 // Earlier sessions in a folder, newest first: { id, title, at (ms) }.
 const SESSIONS = `
 import json, os, re, sys, glob
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 d = os.path.expanduser("~/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", sys.argv[1]))
 out = []
-for f in sorted(glob.glob(d + "/*.jsonl"), key=os.path.getmtime, reverse=True)[:60]:
+for f in sorted(glob.glob(os.path.join(d, "*.jsonl")), key=os.path.getmtime, reverse=True)[:60]:
     title, first = None, None
     try:
-        with open(f, errors="replace") as fh:
+        with open(f, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if '"aiTitle"' in line or '"customTitle"' in line or (first is None and '"type":"user"' in line):
                     try: x = json.loads(line)
@@ -150,18 +219,27 @@ print(json.dumps(out))
 `;
 
 export async function listSessions(folder, on) {
-  const r = await exec("python3", ["-c", SESSIONS, folder], { on });
+  const r = await runPy(["-c", SESSIONS, folder], { on });
   try { return JSON.parse(r.stdout); } catch { return []; }
 }
 
 const AGY_SESSIONS = `
-import datetime, json, os, sqlite3, sys
+import datetime, json, os, pathlib, sqlite3, sys, urllib.parse
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 folder = sys.argv[1] if len(sys.argv) > 1 else ""
-db_path = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
+def norm_path(p):
+    p = urllib.parse.unquote(str(p or "")).replace("\\\\", "/")
+    if p.lower().startswith("file:///"):
+        p = p[8:] if len(p) > 9 and p[9] == ":" else p[7:]
+    p = p.rstrip("/")
+    return p.lower() if (len(p) >= 2 and p[1] == ":") else p
+folder_n = norm_path(folder)
+db_path = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
 out = []
-if os.path.isfile(db_path):
+if db_path.is_file():
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
         rows = conn.execute(
             "SELECT conversation_id, title, preview, workspace_uris, last_modified_time "
             "FROM conversation_summaries WHERE parent_conversation_id = '' ORDER BY last_modified_time DESC LIMIT 80"
@@ -171,7 +249,13 @@ if os.path.isfile(db_path):
             label = (title or preview or "").strip().split("\\n")[0][:120]
             if not label:
                 continue
-            match_folder = not folder or (folder in (uris or ""))
+            match_folder = not folder_n
+            if not match_folder and uris:
+                try:
+                    uri_list = json.loads(uris) if isinstance(uris, str) and uris.strip().startswith("[") else [uris]
+                except Exception:
+                    uri_list = [uris]
+                match_folder = any(folder_n and folder_n in norm_path(u) for u in uri_list)
             ts = 0
             try:
                 dt = datetime.datetime.fromisoformat(str(mod_time).replace("Z", "+00:00"))
@@ -187,7 +271,7 @@ print(json.dumps([{"id": x["id"], "title": x["title"], "at": x["at"]} for x in c
 `;
 
 export async function listAgySessions(folder, on) {
-  const r = await exec("python3", ["-c", AGY_SESSIONS, folder ?? ""], { on });
+  const r = await runPy(["-c", AGY_SESSIONS, folder ?? ""], { on });
   try { return JSON.parse(r.stdout); } catch { return []; }
 }
 
@@ -199,14 +283,11 @@ ${BIN_RESOLVER_PY}
 cwd, mode, arg = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 run_cwd = cwd if (cwd and os.path.isdir(cwd)) else None
 try:
-    p = subprocess.Popen([resolve_bin("codex"), "app-server"], cwd=run_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    p = subprocess.Popen(spawn_args([resolve_bin("codex"), "app-server"]), **popen_kwargs(run_cwd))
 except Exception as e:
     print(json.dumps({"error": str(e)})); sys.stdout.flush(); os._exit(0)
 def stop_proc():
-    try: os.killpg(p.pid, signal.SIGKILL)
-    except Exception:
-        try: p.kill()
-        except Exception: pass
+    kill_tree(p)
 def bail(o):
     print(json.dumps(o)); sys.stdout.flush(); stop_proc(); os._exit(0)
 timer = threading.Timer(min(float(arg.get("timeout", 60)), 28.0), lambda: bail({"error": "Codex didn't answer in time"}))
@@ -257,7 +338,7 @@ bail({"text": answer} if answer else {"error": err or "No answer"})
 `;
 
 const codexRun = async (folder, mode, arg, on) => {
-  const r = await exec("python3", ["-c", CODEX_PY, folder ?? "", mode, JSON.stringify(arg)], { on });
+  const r = await runPy(["-c", CODEX_PY, folder ?? "", mode, JSON.stringify(arg)], { on });
   try { return JSON.parse(r.stdout.trim().split("\n").pop()); } catch { return { error: r.stderr.trim() || "No answer" }; }
 };
 

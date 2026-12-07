@@ -2,12 +2,74 @@
 // dialog with the file, Save (⌘S) and Close. Props: { file, title, overlay }.
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { props, theme, settings, readTextFile, writeTextFile, closeOverlay, openOverlay, notify, appHome, exec } from "herdr";
+import { props, theme, settings, readTextFile, writeTextFile, closeOverlay, openOverlay, notify, appHome, exec, home, window as appWindow } from "herdr";
+import * as fs from "fs/promises";
+import { Buffer } from "buffer";
 import { parseDiagram } from "./diagram.js";
 
 const LANG = { md: "markdown", json: "json", toml: "toml", js: "javascript", sh: "bash", yaml: "yaml", yml: "yaml" };
 
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
+const IS_MAC = (() => {
+  try { return typeof appWindow === "function" && appWindow()?.platform === "macos"; } catch { return false; }
+})();
+
+async function runPy(args, options = {}) {
+  const localWin = !options?.on && isLocalWin();
+  const candidates = localWin
+    ? [["python", args], ["py", ["-3", ...args]], ["python3", args]]
+    : [["python3", args], ["python", args]];
+  let lastResult = null, lastError = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const r = await exec(cmd, cmdArgs, options);
+      lastResult = r;
+      if (r.code !== 9009 && r.code !== 127) return r;
+      if (r.stdout && r.stdout.trim()) return r;
+    } catch (err) { lastError = err; }
+  }
+  if (lastResult) return lastResult;
+  throw lastError ?? new Error("Python runtime not found");
+}
+
+async function copyTextClip(text) {
+  if (isLocalWin()) {
+    const b64 = Buffer.from(String(text ?? ""), "utf8").toString("base64");
+    const r = await exec("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-STA", "-Command",
+      "$bytes = [Convert]::FromBase64String($args[0]); $txt = [System.Text.Encoding]::UTF8.GetString($bytes); Set-Clipboard -Value $txt",
+      b64,
+    ]).catch(() => ({ code: 1 }));
+    return r.code === 0;
+  }
+  const cmd = `if command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf '%s' "$1" | xclip -selection clipboard; fi`;
+  const r = await exec("sh", ["-c", cmd, "sh", text]).catch(() => ({ code: 1 }));
+  return r.code === 0;
+}
+
 async function copyImageFile(path) {
+  if (isLocalWin()) {
+    const b64 = Buffer.from(String(path ?? ""), "utf8").toString("base64");
+    const r = await exec("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-STA", "-Command", `
+      Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+      $p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($args[0]))
+      if (-not (Test-Path -LiteralPath $p)) { exit 1 }
+      $img = [System.Drawing.Image]::FromFile($p)
+      try {
+        $bmp = New-Object System.Drawing.Bitmap($img)
+        try { [System.Windows.Forms.Clipboard]::SetImage($bmp) } finally { $bmp.Dispose() }
+      } finally { $img.Dispose() }
+    `, b64,
+    ]).catch(() => ({ code: 1 }));
+    return r.code === 0;
+  }
   const r = await exec("sh", ["-c", `
     if command -v osascript >/dev/null 2>&1; then
       osascript - "$1" >/dev/null 2>&1 <<'APPLESCRIPT'
@@ -37,14 +99,14 @@ import json, os, pathlib, sys, tempfile
 path = pathlib.Path(sys.argv[1])
 text = sys.argv[2]
 expected = json.loads(sys.argv[3])
-current = path.read_text("utf-8") if path.exists() else None
+current = path.open("r", encoding="utf-8", newline="").read() if path.exists() else None
 if current != expected:
     sys.stderr.write("File changed on disk before saving; reopen to merge.\\n")
     sys.exit(2)
 path.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".herdr-save-")
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
         handle.write(text)
     os.replace(tmp, path)
 except Exception:
@@ -110,7 +172,12 @@ export default class ChatFile extends View {
     });
     this.code.on("change", (_e, cx) => { this.status = this.code.value() === (this.saved ?? "") ? "" : "Edited"; cx.notify(); });
     this.handle = cx.focus_handle();
-    try { cx.bind_keys([{ keystroke: "cmd-s", action: "chat_file_save", context: "ChatFile" }]); } catch {}
+    try {
+      cx.bind_keys([
+        { keystroke: "cmd-s", action: "chat_file_save", context: "ChatFile" },
+        { keystroke: "ctrl-s", action: "chat_file_save", context: "ChatFile" },
+      ]);
+    } catch {}
     cx.spawn(async (cx) => {
       const text = await readTextFile(this.file, { on: this.on }).catch(() => null);
       this.saved = text;
@@ -125,10 +192,12 @@ export default class ChatFile extends View {
     cx.spawn(async (cx) => {
       try {
         if (this.on) {
-          const r = await exec("python3", ["-c", REMOTE_SAVE_PY, this.file, text, JSON.stringify(this.saved)], { on: this.on });
+          const r = await runPy(["-c", REMOTE_SAVE_PY, this.file, text, JSON.stringify(this.saved)], { on: this.on });
           if (r.code !== 0) throw new Error(r.stderr.trim() || "Could not save remote file");
         } else {
-          await exec("mkdir", ["-p", this.file.replace(/\/[^/]*$/, "")]);
+          // 跨平台创建父目录（兼容 Windows 反斜杠路径且不依赖外部 mkdir 命令）
+          const parent = String(this.file ?? "").replace(/[\\/][^\\/]*$/, "");
+          if (parent && parent !== this.file) await fs.mkdir(parent, { recursive: true }).catch(() => {});
           await writeTextFile(this.file, text, this.saved);
         }
         this.saved = text;
@@ -272,7 +341,7 @@ export default class ChatFile extends View {
           this.imageScale = null; this.imageOffset = { x: 0, y: 0 }; cx.notify();
         }))
         .child(div().w(1).h(16).mx(2).bg(t.border))
-        .child(button("image-copy", svg(this.imageCopied ? "mods/chat-file/check.svg" : "mods/chat-file/copy.svg").size(16), "Copy image (⌘C)", cx => this.copyCurrentImage(cx)))
+        .child(button("image-copy", svg(this.imageCopied ? "mods/chat-file/check.svg" : "mods/chat-file/copy.svg").size(16), IS_MAC ? "Copy image (⌘C)" : "Copy image (Ctrl+C)", cx => this.copyCurrentImage(cx)))
         )
         .when(Boolean(this.imageMenuAt), el => el.child(
           div().id("image-context-copy").absolute().left(this.imageMenuAt.x).top(this.imageMenuAt.y)
@@ -358,8 +427,7 @@ export default class ChatFile extends View {
         .child(btn("diag-zoom-in", "+", (_e, cx) => { this.diagramFont = Math.min(22, fontSize + 1); cx.notify(); }))
         .child(btn("diag-copy-btn", svg(this.diagramCopied ? "mods/chat-file/check.svg" : "mods/chat-file/copy.svg").size(14), (_e, cx) => {
           cx.spawn(async (cx) => {
-            const cmd = `if command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$1" | wl-copy; elif command -v xclip >/dev/null 2>&1; then printf '%s' "$1" | xclip -selection clipboard; fi`;
-            await exec("sh", ["-c", cmd, "sh", code]).catch(() => null);
+            await copyTextClip(code).catch(() => null);
             this.diagramCopied = true;
             cx.notify();
             cx.timer?.after?.(1500, (cx) => { this.diagramCopied = false; cx.notify(); });
@@ -386,7 +454,7 @@ export default class ChatFile extends View {
       .on_action("chat_file_save", (_e, cx) => this.save(cx))
       .child(h_flex().px(14).py(10).gap(10).items_center().border_b(1).border_color(t.border)
         .child(v_flex().flex_1().min_w(0)
-          .child(div().font_semibold().child(p.title ?? this.file?.split("/").pop() ?? "File"))
+          .child(div().font_semibold().child(p.title ?? this.file?.split(/[\\/]/).pop() ?? "File"))
           .child(div().text_size(11.5).text_color(t.dim).truncate().child(this.file ?? "")))
         .when(Boolean(this.status), (el) => el.child(div().text_size(12).text_color(/Couldn't/.test(this.status) ? t.blocked : t.muted).child(this.status)))
         .child(btn("close", "Close", () => closeOverlay(p.overlay)))

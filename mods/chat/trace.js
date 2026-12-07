@@ -13,7 +13,7 @@ const perfNow = () => {
 
 /** Appends a chunk to `path`, using fs.appendFile when available or read+write in GPUI. */
 async function appendText(path, chunk) {
-  const slash = path.lastIndexOf("/");
+  const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   if (slash > 0) await fs.mkdir(path.slice(0, slash), { recursive: true }).catch(() => {});
   const mod = /** @type {{ appendFile?: (p: string, d: string, e?: string) => Promise<void> }} */ (/** @type {unknown} */ (fs));
   if (typeof mod.appendFile === "function") {
@@ -51,7 +51,9 @@ export class HandoffTracer {
   /** Resolves the sanitized JSONL log path for the current chat instance. */
   path() {
     const safeId = String(this.getId() || "default").replace(/[^A-Za-z0-9._-]+/g, "_");
-    return `${this.resolveDir()}/herdr-codex-handoff-${safeId}.jsonl`;
+    const dir = String(this.resolveDir() ?? "");
+    const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+    return `${dir.replace(/[\\/]+$/, "")}${sep}herdr-codex-handoff-${safeId}.jsonl`;
   }
 
   /** Records a monotonic JSONL trace event, deduplicating high-frequency signatures. */

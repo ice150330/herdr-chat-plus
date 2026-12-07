@@ -137,7 +137,8 @@ export function conversationTitle(terminal, sharedTitles = null) {
     const cached = (key && merged[key]) || (key && agySessionTitles.get(key)) || "";
     if (cached) return cached;
     const raw = (terminal?.title ?? "").trim();
-    if (!raw || /^agy(?:\s|$)/i.test(raw)) return "Antigravity";
+    // Windows 下 ConPTY 默认把标题设为外层壳路径（pwsh.exe / powershell.exe / cmd.exe），视为未命名会话
+    if (!raw || /^agy(?:\s|$)/i.test(raw) || /(?:^|[\\/])(?:pwsh|powershell|cmd)(?:\.exe)?$/i.test(raw)) return "Antigravity";
     return raw;
   }
   const identity = codexTitleIdentity(terminal);

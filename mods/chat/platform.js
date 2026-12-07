@@ -1,12 +1,61 @@
-// What the chat needs from the desktop it runs on, for macOS and Linux:
-// the clipboard, the file picker, opening a file, and an image's size.
-// Each tries the macOS tool first, then the Linux ones (Wayland, then X11).
-import { exec } from "herdr";
+// 桌面平台能力适配（macOS / Linux / Windows）：剪贴板、文件选择器、打开文件与图片尺寸读取。
+import { exec, home, window as appWindow, pickFiles as herdrPickFiles } from "herdr";
+import { Buffer } from "buffer";
 
 const sh = (script, ...args) => exec("sh", ["-c", script, "sh", ...args]);
 
-// Puts text on the clipboard; false when no clipboard tool is installed.
+// 判断当前本地运行环境是否为 Windows（兼容 GPUI 与 Node 测试环境）
+export function isLocalWindows() {
+  try {
+    if (typeof process !== "undefined" && process?.platform === "win32") return true;
+  } catch {}
+  try {
+    if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true;
+  } catch {}
+  try {
+    if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true;
+  } catch {}
+  return false;
+}
+
+// 跨平台调用 Python：本地 Windows 优先使用 python（避开 Microsoft Store 的 python3 占位符），远程或类 Unix 优先 python3
+export async function execPython(args, options = {}) {
+  const localWin = !options?.on && isLocalWindows();
+  const candidates = localWin
+    ? [["python", args], ["py", ["-3", ...args]], ["python3", args]]
+    : [["python3", args], ["python", args]];
+  let lastResult = null;
+  let lastError = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const r = await exec(cmd, cmdArgs, options);
+      lastResult = r;
+      // 9009 为 Windows 应用商店占位符/命令不存在退出码，127 为类 Unix 命令不存在
+      if (r.code !== 9009 && r.code !== 127) return r;
+      if (r.stdout && r.stdout.trim()) return r;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (lastResult) return lastResult;
+  throw lastError ?? new Error("Python runtime not found");
+}
+
+const ps = (script, ...args) => exec(
+  "powershell.exe",
+  ["-NoProfile", "-NonInteractive", "-STA", "-Command", script, ...args],
+);
+
+// 将文本写入系统剪贴板；若缺少剪贴板工具则返回 false。
 export async function copyText(text) {
+  if (isLocalWindows()) {
+    const b64 = Buffer.from(String(text ?? ""), "utf8").toString("base64");
+    const r = await ps(
+      "$bytes = [Convert]::FromBase64String($args[0]); $txt = [System.Text.Encoding]::UTF8.GetString($bytes); Set-Clipboard -Value $txt",
+      b64,
+    ).catch(() => ({ code: 1 }));
+    return r.code === 0;
+  }
   const r = await sh(`
     if command -v pbcopy >/dev/null 2>&1; then printf "%s" "$1" | pbcopy
     elif [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then printf "%s" "$1" | wl-copy
@@ -18,8 +67,22 @@ export async function copyText(text) {
   return r.code === 0;
 }
 
-// Puts an image file on the clipboard as PNG/TIFF; false on failure, "missing" when no tool is installed.
+// 将图片文件写入系统剪贴板；失败返回 false，无工具返回 "missing"。
 export async function copyImage(path) {
+  if (isLocalWindows()) {
+    const b64 = Buffer.from(String(path ?? ""), "utf8").toString("base64");
+    const r = await ps(`
+      Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+      $p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($args[0]))
+      if (-not (Test-Path -LiteralPath $p)) { exit 1 }
+      $img = [System.Drawing.Image]::FromFile($p)
+      try {
+        $bmp = New-Object System.Drawing.Bitmap($img)
+        try { [System.Windows.Forms.Clipboard]::SetImage($bmp) } finally { $bmp.Dispose() }
+      } finally { $img.Dispose() }
+    `, b64).catch(() => ({ code: 1 }));
+    return r.code === 0;
+  }
   const r = await sh(`
     if command -v osascript >/dev/null 2>&1; then
       osascript - "$1" >/dev/null 2>&1 <<'APPLESCRIPT'
@@ -44,9 +107,19 @@ APPLESCRIPT
   return r.code === 3 ? "missing" : r.code === 0;
 }
 
-// Reads file paths copied onto the clipboard (e.g. Finder Cmd+C on images,
-// PDFs, docs, or code files). Returns [] when clipboard holds no file URLs.
+// 读取剪贴板中复制的文件路径列表（如资源管理器 Ctrl+C 或 Finder Cmd+C）。
 export async function pasteClipboardFiles() {
+  if (isLocalWindows()) {
+    const r = await ps(`
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      Add-Type -AssemblyName System.Windows.Forms
+      if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+        foreach ($f in [System.Windows.Forms.Clipboard]::GetFileDropList()) { [Console]::WriteLine($f) }
+      }
+    `).catch(() => ({ code: 1, stdout: "" }));
+    if (r.code !== 0 || !r.stdout) return [];
+    return r.stdout.split("\n").map((l) => l.replace(/\r$/, "").trim()).filter(Boolean);
+  }
   const r = await sh(`
     if command -v osascript >/dev/null 2>&1; then
       osascript 2>/dev/null <<'APPLESCRIPT'
@@ -73,9 +146,21 @@ APPLESCRIPT
   return r.stdout.split("\n").map((l) => l.replace(/\r$/, "").trim()).filter(Boolean);
 }
 
-// Saves an image on the clipboard to `path` as PNG: true, false when there's
-// none, or "missing" when this desktop has no tool to read it.
+// 将剪贴板中的图片保存为 PNG 到指定路径：成功返回 true，无图片返回 false，无工具返回 "missing"。
 export async function pasteImage(path) {
+  if (isLocalWindows()) {
+    const b64 = Buffer.from(String(path ?? ""), "utf8").toString("base64");
+    const r = await ps(`
+      Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+      $p = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($args[0]))
+      $img = [System.Windows.Forms.Clipboard]::GetImage()
+      if ($null -eq $img) { exit 1 }
+      try {
+        $img.Save($p, [System.Drawing.Imaging.ImageFormat]::Png)
+      } finally { $img.Dispose() }
+    `, b64).catch(() => ({ code: 1 }));
+    return r.code === 0;
+  }
   const r = await sh(`
     if command -v osascript >/dev/null 2>&1; then
       osascript - "$1" >/dev/null 2>&1 <<'APPLESCRIPT'
@@ -99,14 +184,38 @@ APPLESCRIPT
   return r.code === 3 ? "missing" : r.code === 0;
 }
 
-// Opens a file in the desktop's default app (an image in Preview, say).
+// 使用系统默认应用打开文件。
 export function openFile(path) {
+  if (isLocalWindows()) {
+    return execPython(["-c", "import os, sys; os.startfile(sys.argv[1])", path]).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+  }
   return sh(`if command -v open >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then open "$1"; else xdg-open "$1" >/dev/null 2>&1 & fi`, path);
 }
 
-// The system's file picker, several files at once: their paths, [] when
-// cancelled, or null when this desktop has no picker the chat can use.
+// 打开系统文件选择器（支持多选）；取消返回 []，不可用返回 null。
 export async function pickFiles(prompt = "Attach to your message") {
+  // 优先使用 Herdr 原生文件选择器（Windows / macOS / Linux 均原生支持）
+  if (typeof herdrPickFiles === "function") {
+    try {
+      const chosen = await herdrPickFiles({ prompt, multiple: true });
+      return Array.isArray(chosen) ? chosen : [];
+    } catch {}
+  }
+  if (isLocalWindows()) {
+    const b64 = Buffer.from(String(prompt ?? ""), "utf8").toString("base64");
+    const r = await ps(`
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      Add-Type -AssemblyName System.Windows.Forms
+      $dlg = New-Object System.Windows.Forms.OpenFileDialog
+      $dlg.Title = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($args[0]))
+      $dlg.Multiselect = $true
+      if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        foreach ($f in $dlg.FileNames) { [Console]::WriteLine($f) }
+      }
+    `, b64).catch(() => ({ code: 1, stdout: "" }));
+    if (r.code !== 0) return null;
+    return r.stdout.split("\n").map((l) => l.replace(/\r$/, "")).filter(Boolean);
+  }
   const r = await sh(`
     if command -v osascript >/dev/null 2>&1; then
       osascript - "$1" <<'APPLESCRIPT'

@@ -1,8 +1,33 @@
-import {exec,appHome} from "herdr";
+import {exec,appHome,home,window as appWindow} from "herdr";
 import * as fs from "fs/promises";
 import {Buffer} from "buffer";
 import {createHash} from "crypto";
 import {imageSize} from "./image-size.js";
+
+function isLocalWin() {
+  try { if (typeof process !== "undefined" && process?.platform === "win32") return true; } catch {}
+  try { if (typeof appWindow === "function" && appWindow()?.platform === "windows") return true; } catch {}
+  try { if (typeof home === "function" && /^[A-Za-z]:[\\/]/.test(home() ?? "")) return true; } catch {}
+  return false;
+}
+
+async function runPy(args, options = {}) {
+  const localWin = !options?.on && isLocalWin();
+  const candidates = localWin
+    ? [["python", args], ["py", ["-3", ...args]], ["python3", args]]
+    : [["python3", args], ["python", args]];
+  let lastResult = null, lastError = null;
+  for (const [cmd, cmdArgs] of candidates) {
+    try {
+      const r = await exec(cmd, cmdArgs, options);
+      lastResult = r;
+      if (r.code !== 9009 && r.code !== 127) return r;
+      if (r.stdout && r.stdout.trim()) return r;
+    } catch (err) { lastError = err; }
+  }
+  if (lastResult) return lastResult;
+  throw lastError ?? new Error("Python runtime not found");
+}
 
 export const isImageFile=file=>/\.(png|jpe?g|gif|webp|bmp|tiff?|heic|avif)$/i.test(file??'');
 // Keep base64 below Herdr exec's 8 MiB output bound, including response overhead.
@@ -21,7 +46,7 @@ except (OSError, ValueError) as error:
     sys.exit(1)
 `;
 export async function loadPreviewImage(file,on) {
- const result=await exec("python3",["-c",IMAGE_READ_PY,file,String(IMAGE_BYTES)],{on});
+ const result=await runPy(["-c",IMAGE_READ_PY,file,String(IMAGE_BYTES)],{on});
  if(result.code!==0)throw new Error(result.stderr.trim()||"Could not read this image.");
  const encoded=result.stdout.trim();
  const id=createHash("sha1").update(encoded).digest("hex");

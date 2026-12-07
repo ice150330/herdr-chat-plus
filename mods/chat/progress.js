@@ -325,7 +325,8 @@ export function projectSummary({
   homeDir = null,
 } = {}) {
   const cwd = pane?.cwd ?? term?.foreground?.cwd ?? term?.cwd ?? null;
-  const displayCwd = cwd && homeDir && cwd.startsWith(homeDir)
+  const normCmp = (p) => (typeof p === "string" ? (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/").toLowerCase() : p) : "");
+  const displayCwd = cwd && homeDir && normCmp(cwd).startsWith(normCmp(homeDir))
     ? `~${cwd.slice(homeDir.length) || ""}`
     : cwd;
   const baseName = cwd ? (cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || cwd) : null;

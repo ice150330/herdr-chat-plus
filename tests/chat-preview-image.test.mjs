@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {runInNewContext} from 'node:vm';
 import {test} from 'node:test';
+const PY=process.platform==='win32'?'python':'python3';
 const source=readFileSync(new URL('../mods/chat-preview/image-preview.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace(/export /g,'');
 const main=readFileSync(new URL('../mods/chat-preview/main.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace('export default class Preview','class Preview');
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6rLkAAAAASUVORK5CYII=','base64');
@@ -26,9 +27,9 @@ test('the binary reader preserves a PNG and gives a clear error for oversized in
  const s=loader(),folder=mkdtempSync(join(tmpdir(),'herdr-image-preview-'));
  try{
   const path=join(folder,'image.png');writeFileSync(path,png);
-  const encoded=execFileSync('python3',['-c',s.IMAGE_READ_PY,path,String(png.length)],{encoding:'utf8'}).trim();
+  const encoded=execFileSync(PY,['-c',s.IMAGE_READ_PY,path,String(png.length)],{encoding:'utf8'}).trim();
   assert(Buffer.from(encoded,'base64').equals(png));
-  assert.throws(()=>execFileSync('python3',['-c',s.IMAGE_READ_PY,path,'1'],{stdio:'pipe'}),/Command failed/);
+  assert.throws(()=>execFileSync(PY,['-c',s.IMAGE_READ_PY,path,'1'],{stdio:'pipe'}),/Command failed/);
  }finally{rmSync(folder,{recursive:true,force:true});}
 });
 function view(overrides={}){

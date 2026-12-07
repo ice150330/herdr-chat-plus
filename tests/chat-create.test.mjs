@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, delimiter} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {runInNewContext} from 'node:vm';
 import {test} from 'node:test';
+const PY = process.platform === 'win32' ? 'python' : 'python3';
+function writeMockCli(dir, jsBody) {
+ if (process.platform === 'win32') {
+  writeFileSync(join(dir, 'herdr-app.cjs'), jsBody);
+  writeFileSync(join(dir, 'herdr-app.cmd'), `@echo off\r\n"${process.execPath}" "%~dp0herdr-app.cjs" %*\r\n`);
+ } else {
+  writeFileSync(join(dir, 'herdr-app'), `#!/usr/bin/env node\n${jsBody}`, {mode: 0o755});
+ }
+}
 const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8')
  .replace(/^import[\s\S]*?;\n/gm,'').replace('export default class Chat','class Chat');
 const script=runInNewContext(source+'\nNEW_SPACE',{View:class {},appWindow:()=>({platform:'macos'})});
@@ -12,16 +21,15 @@ test('new remote chat starts one terminal and selects local presentation without
  const dir=mkdtempSync(join(tmpdir(),'chat-create-test-'));
  try {
   const log=join(dir,'calls.jsonl');
-  writeFileSync(join(dir,'herdr-app'),`#!/usr/bin/env node
-const fs=require('node:fs');const [,,verb,command,arg]=process.argv;
+  writeMockCli(dir, `const fs=require('node:fs');const [,,verb,command,arg]=process.argv;
 if(verb==='ls'){console.log(JSON.stringify({spaces:[{tabs:[{id:'alias/tb-owner',terminals:[{pane:'alias/p-agent',terminal:'alias/t8'}]}]}]}));process.exit(0);}
 const args=JSON.parse(arg);fs.appendFileSync(process.env.CHAT_TEST_LOG,JSON.stringify({command,args})+'\\n');
 if(command==='space.new')console.log(JSON.stringify({terminal:'alias/t8',tab:'alias/tb-owner'}));
 else console.log(JSON.stringify({ok:true}));
-`,{mode:0o755});
+`);
   const tree=JSON.parse(readFileSync(new URL('../layouts/chat.json',import.meta.url)));
-  execFileSync('python3',['-c',script,'{}',JSON.stringify(tree),JSON.stringify({started:true})],
-   {env:{...process.env,PATH:dir+':'+process.env.PATH,CHAT_TEST_LOG:log}});
+  execFileSync(PY,['-c',script,'{}',JSON.stringify(tree),JSON.stringify({started:true})],
+   {env:{...process.env,PATH:dir+delimiter+process.env.PATH,CHAT_TEST_LOG:log}});
   const calls=readFileSync(log,'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(c=>c.command),['space.new','layout.set','chat.focus']);
   const find=(n,id)=>n.id===id?n:(n.children||[]).map(c=>find(c,id)).find(Boolean);
@@ -56,8 +64,7 @@ test('new chat does not hijack active view or focus if user already switched to 
  const dir=mkdtempSync(join(tmpdir(),'chat-create-race-'));
  try {
   const log=join(dir,'calls.jsonl');
-  writeFileSync(join(dir,'herdr-app'),`#!/usr/bin/env node
-const fs=require('node:fs');const [,,verb,command,arg]=process.argv;
+  writeMockCli(dir, `const fs=require('node:fs');const [,,verb,command,arg]=process.argv;
 if(verb==='ls'){console.log(JSON.stringify({spaces:[
   {active:false,tabs:[{id:'tb-new',active:true,terminals:[{pane:'p-new',terminal:'t9'}]}]},
   {active:true,tabs:[{id:'tb-other',active:true,terminals:[{pane:'p-other',terminal:'t1'}]}]},
@@ -65,10 +72,10 @@ if(verb==='ls'){console.log(JSON.stringify({spaces:[
 const args=JSON.parse(arg);fs.appendFileSync(process.env.CHAT_TEST_LOG,JSON.stringify({command,args})+'\\n');
 if(command==='space.new')console.log(JSON.stringify({terminal:'t9',tab:'tb-new'}));
 else console.log(JSON.stringify({ok:true}));
-`,{mode:0o755});
+`);
   const tree=JSON.parse(readFileSync(new URL('../layouts/chat.json',import.meta.url)));
-  execFileSync('python3',['-c',script,'{}',JSON.stringify(tree),JSON.stringify({started:true})],
-   {env:{...process.env,PATH:dir+':'+process.env.PATH,CHAT_TEST_LOG:log}});
+  execFileSync(PY,['-c',script,'{}',JSON.stringify(tree),JSON.stringify({started:true})],
+   {env:{...process.env,PATH:dir+delimiter+process.env.PATH,CHAT_TEST_LOG:log}});
   const calls=readFileSync(log,'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(c=>c.command),['space.new','layout.set']);
   const find=(n,id)=>n.id===id?n:(n.children||[]).map(c=>find(c,id)).find(Boolean);

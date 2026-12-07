@@ -282,19 +282,20 @@ test("chat-file REMOTE_SAVE_PY enforces optimistic concurrency and writes atomic
   );
   const dir = mkdtempSync(join(tmpdir(), "chat-remote-save-"));
   const target = join(dir, "nested/CLAUDE.md");
+  const PY = process.platform === "win32" ? "python" : "python3";
   try {
     // 1. New file (expected = null) creates parent dirs and writes content
-    execFileSync("python3", ["-c", remoteSavePy, target, "first version\n", "null"], { encoding: "utf8" });
+    execFileSync(PY, ["-c", remoteSavePy, target, "first version\n", "null"], { encoding: "utf8" });
     assert.equal(readFileSync(target, "utf8"), "first version\n");
 
     // 2. Matching expected content updates atomically
-    execFileSync("python3", ["-c", remoteSavePy, target, "second version\n", JSON.stringify("first version\n")], { encoding: "utf8" });
+    execFileSync(PY, ["-c", remoteSavePy, target, "second version\n", JSON.stringify("first version\n")], { encoding: "utf8" });
     assert.equal(readFileSync(target, "utf8"), "second version\n");
 
     // 3. Stale expected content fails with exit code 2 without clobbering disk
     writeFileSync(target, "external edit\n");
     assert.throws(
-      () => execFileSync("python3", ["-c", remoteSavePy, target, "overwrite\n", JSON.stringify("second version\n")], { encoding: "utf8", stdio: "pipe" }),
+      () => execFileSync(PY, ["-c", remoteSavePy, target, "overwrite\n", JSON.stringify("second version\n")], { encoding: "utf8", stdio: "pipe" }),
       /File changed on disk/,
     );
     assert.equal(readFileSync(target, "utf8"), "external edit\n");

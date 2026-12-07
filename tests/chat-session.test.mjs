@@ -5,6 +5,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {runInNewContext} from 'node:vm';
 import {test} from 'node:test';
+const PY=process.platform==='win32'?'python':'python3';
+const homeEnv=(home)=>({...process.env,HOME:home,USERPROFILE:home});
 const load=(file,name)=>runInNewContext(readFileSync(new URL('../mods/chat/'+file,import.meta.url),'utf8').replace(/^import .*;\n/gm,'').replace(/export /g,'')+'\n'+name);
 const script=load('session.js','SESSION_PY'), history=load('history.js','HISTORY_PY');
 function fixture(fn){
@@ -16,7 +18,7 @@ function fixture(fn){
  const write=(i,text,base)=>writeFileSync(files[i],JSON.stringify({type:'session_meta',payload:{id:ids[i],cwd:'/repo',...(base?{history_base:base}:{})}})+'\n'+text);
  write(0,message(common));const bound=Buffer.byteLength(readFileSync(files[0]));
  write(1,message('First distinctive child message with enough characters')+message('Second distinctive child reply with enough characters','agent_message'),{thread_id:ids[0],end_byte_offset:bound});
- const resolve=(screen,identity=null,previous=null)=>JSON.parse(execFileSync('python3',['-c',script,JSON.stringify([screen,'/repo',files[0],history,identity,previous])],{env:{...process.env,HOME:home},encoding:'utf8'}));
+ const resolve=(screen,identity=null,previous=null)=>JSON.parse(execFileSync(PY,['-c',script,JSON.stringify([screen,'/repo',files[0],history,identity,previous])],{env:homeEnv(home),encoding:'utf8'}));
  try{fn({resolve,files,ids,common});}finally{rmSync(home,{recursive:true,force:true});}
 }
 test('shared inherited fork history remains ambiguous despite open parent hint',()=>fixture(({resolve,common})=>assert.equal(resolve(common).file,null)));

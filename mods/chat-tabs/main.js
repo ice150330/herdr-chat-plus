@@ -129,23 +129,32 @@ export default class Tabs extends View {
     const owner = meta && presentationPane(meta, panes());
     this.tabViews ??= new Map();
     const current = activeTab?.id;
+    if (this.pendingView) {
+      if (view?.active === this.pendingView.child || this.pendingView.tab !== current || Date.now() >= this.pendingView.until) {
+        this.pendingView = null;
+      }
+    }
     if (this.viewTab && this.viewTab !== current && view) {
       if (view.active !== "main" && owner?.tab === this.viewTab)
         this.tabViews.set(this.viewTab, view.active);
-      else if (view.active === "main") this.tabViews.delete(this.viewTab);
+      else if (view.active === "main" && this.pendingView?.tab !== this.viewTab) this.tabViews.delete(this.viewTab);
     }
     if (!this.viewTab && owner && view && view.active !== "main")
       this.tabViews.set(owner.tab, view.active);
     if (this.viewTab !== current) {
       this.viewTab = current;
+      this.leavingChat = false;
       const saved = this.tabViews.get(current);
       const target = saved && presentationPane(pageMeta(findNode(tree, saved)) ?? {}, panes());
       if (target && target.tab === current) {
+        this.pendingView = { child: saved, tab: current, until: Date.now() + 800 };
         run("layout.select", { stack: "conversation-view", child: saved });
         return div();
       }
+      this.pendingView = null;
     }
-    const leaveChat = view && view.active !== "main" && (!owner || owner.tab !== current);
+    const awaitingView = Boolean(this.pendingView && this.pendingView.tab === current && view?.active !== this.pendingView.child);
+    const leaveChat = !awaitingView && view && view.active !== "main" && (!owner || owner.tab !== current);
     if (leaveChat && !this.leavingChat) {
       this.leavingChat = true;
       run("layout.select", { stack: "conversation-view", child: "main" });
@@ -156,7 +165,7 @@ export default class Tabs extends View {
     // run() is asynchronous. Do not resend a file-writing command on every
     // redraw while it is pending (or if an older app rejects the change).
     if (frame?.focus?.color === focusColor) this.pendingFocusColor = null;
-    if (!leaveChat && (!view || view.active === "main") && frame && frame.focus?.color !== focusColor && this.pendingFocusColor !== focusColor) {
+    if (!awaitingView && !leaveChat && (!view || view.active === "main") && frame && frame.focus?.color !== focusColor && this.pendingFocusColor !== focusColor) {
       this.pendingFocusColor = focusColor;
       const updated = JSON.parse(JSON.stringify(tree));
       find(updated, "main").content.pane.focus = {

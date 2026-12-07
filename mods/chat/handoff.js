@@ -4,13 +4,22 @@
 
 function normText(s) {
   return typeof s === "string"
-    ? s.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[`*_~]/g, "").replace(/\s+/g, " ").trim()
+    ? s
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/^\s*(?:#{1,6}\s+|[-*•◦▸]\s+)/gm, "")
+        .replace(/[`*_~#>]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
     : "";
 }
 
 function compactText(s) {
   return typeof s === "string"
-    ? s.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[`*_~\s]+/g, "").trim()
+    ? s
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/^\s*(?:#{1,6}\s+|[-*•◦▸]\s+)/gm, "")
+        .replace(/[`*_~#>\s]+/g, "")
+        .trim()
     : "";
 }
 
@@ -19,9 +28,12 @@ function sameAssistantText(screenText, loggedText) {
   const b = normText(loggedText);
   if (!a || !b) return false;
   if (a === b || b.startsWith(a) || b.endsWith(a)) return true;
+  if (a.length >= 24 && (b.includes(a) || b.includes(a.slice(0, 60)) || b.includes(a.slice(-60)))) return true;
   const ca = compactText(screenText);
   const cb = compactText(loggedText);
-  return ca.length >= 4 && (ca === cb || cb.startsWith(ca) || cb.endsWith(ca));
+  if (ca.length < 4) return false;
+  if (ca === cb || cb.startsWith(ca) || cb.endsWith(ca)) return true;
+  return ca.length >= 20 && (cb.includes(ca) || cb.includes(ca.slice(0, 50)) || cb.includes(ca.slice(-50)));
 }
 
 export class CodexHandoff {

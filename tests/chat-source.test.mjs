@@ -128,3 +128,50 @@ test("Tail uses native local fs without spawning python3 when fs/promises is ava
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Tail.readLocal reads only newly appended byte ranges via fs.open without calling fs.readFile", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chat-tail-inc-"));
+  const file = join(dir, "session.jsonl");
+  try {
+    let readFileCalls = 0;
+    let bytesReadTotal = 0;
+    const wrappedFs = {
+      stat: (...a) => fsPromises.stat(...a),
+      readFile: async (...a) => { readFileCalls++; return fsPromises.readFile(...a); },
+      open: async (...a) => {
+        const fh = await fsPromises.open(...a);
+        return {
+          async read(buf, offset, length, position) {
+            const res = await fh.read(buf, offset, length, position);
+            bytesReadTotal += res.bytesRead;
+            return res;
+          },
+          close: () => fh.close(),
+        };
+      },
+    };
+    const code = source.replace(/^import .*;\n/gm, "").replace(/export /g, "");
+    const Tail = runInNewContext(`${code}\nTail`, {
+      exec: async () => { throw new Error("should not spawn python3"); },
+      fs: wrappedFs,
+      Buffer,
+    });
+    const bigLine = JSON.stringify({ id: 1, pad: "x".repeat(4000) }) + "\n";
+    writeFileSync(file, bigLine);
+    const tail = new Tail(file, null, 100_000);
+    const first = await tail.read();
+    assert.equal(first.length, 1);
+    assert.equal(readFileCalls, 0);
+
+    // Append a small 30-byte line and verify we read ONLY ~30 bytes, not the 4KB prefix.
+    bytesReadTotal = 0;
+    const delta = JSON.stringify({ id: 2, ok: true }) + "\n";
+    appendFileSync(file, delta);
+    const next = await tail.read();
+    assert.equal(readFileCalls, 0);
+    assert.equal(bytesReadTotal, Buffer.byteLength(delta, "utf8"));
+    assert.deepEqual(Array.from(next, (l) => JSON.parse(l).id), [2]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

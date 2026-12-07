@@ -172,7 +172,7 @@ function agyLiveSnapshot(lines) {
       at: replyStart,
       promptLine,
       blockOrdinal: blockOrdinal + 1,
-      afterToolInBlock: lastActionIdx >= 0,
+      afterToolInBlock: false,
       workedAfterAt: false,
       statusAfterAt: Boolean(spinnerTitle),
     };

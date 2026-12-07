@@ -42,9 +42,17 @@ const AGY = `
 kids=$(pgrep -P "$1" 2>/dev/null | tr '\\n' ' ')
 grand=$(for k in $kids; do pgrep -P "$k" 2>/dev/null; done | tr '\\n' ' ')
 pids="$1 $kids $grand"
-ids=$(ps -o args= -p $pids 2>/dev/null | grep -Eo -- '--conversation[= ][0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}')
+ids=$(ps -o args= -p "$1" 2>/dev/null | grep -Eo -- '--conversation[= ][0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}')
 if [ -z "$ids" ]; then
-  ids=$(for p in $pids; do
+  ids=$(ps -o args= -p $pids 2>/dev/null | grep -Eo -- '--conversation[= ][0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}')
+fi
+if [ -z "$ids" ]; then
+  # Prefer the CLI process's own open presence/conversation handles before
+  # scanning child/grandchild daemons that may be shared across sessions.
+  ids=$({ lsof -nP -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p'; ls -l "/proc/$1/fd" 2>/dev/null | sed 's/.* -> //'; } | grep -Eo '/antigravity-cli/(presence|conversations|brain)/[0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}$' | sort -u)
+fi
+if [ -z "$ids" ]; then
+  ids=$(for p in $kids $grand; do
     { lsof -nP -p "$p" -Fn 2>/dev/null | sed -n 's/^n//p'; ls -l "/proc/$p/fd" 2>/dev/null | sed 's/.* -> //'; }
   done | grep -Eo '/antigravity-cli/(presence|conversations|brain)/[0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}$' | sort -u)
 fi
@@ -119,21 +127,70 @@ export class Tail {
   }
 
   async readLocal() {
-    if (this.on || typeof fs === "undefined" || typeof fs?.stat !== "function" || typeof fs?.readFile !== "function") return null;
+    if (this.on || typeof fs === "undefined" || typeof fs?.stat !== "function") return null;
     const st = await fs.stat(this.file).catch(() => null);
     if (!st || !Number.isFinite(st.size)) return null;
     const size = st.size;
     if (this.offset !== null && size === this.offset) return [];
-    // For huge logs (>16 MiB) let TAIL_PY seek directly without loading the whole file.
-    if (size > 16 * 1024 * 1024) return null;
+    const first = this.offset === null;
+    let off = first ? Math.max(0, size - this.bytes) : (this.offset > size ? 0 : this.offset);
+    let skip = first ? off > 0 : this.skipFirst;
+    const trunc = first && off > 0;
+    if (typeof fs.open === "function") {
+      // Incremental byte-range read: only read newly appended bytes instead of
+      // re-reading the entire multi-megabyte transcript on every log update.
+      const fh = await fs.open(this.file, "r").catch(() => null);
+      if (fh && typeof fh.read === "function") {
+        try {
+          const out = [];
+          let curOff = off;
+          let curSkip = skip;
+          for (let guard = 0; guard < 16 && curOff < size; guard++) {
+            const toRead = Math.min(size - curOff, TAIL_CHUNK_BYTES);
+            const buf = Buffer.allocUnsafe(toRead);
+            let got = 0;
+            while (got < toRead) {
+              const res = await fh.read(buf, got, toRead - got, curOff + got);
+              const n = res?.bytesRead ?? 0;
+              if (n <= 0) break;
+              got += n;
+            }
+            if (got <= 0) break;
+            const part = buf.subarray(0, got);
+            const cut = part.lastIndexOf(0x0a);
+            if (cut < 0) {
+              if (got >= TAIL_CHUNK_BYTES) return null;
+              break;
+            }
+            let chunk = part.subarray(0, cut + 1);
+            curOff += cut + 1;
+            if (curSkip) {
+              const nl = chunk.indexOf(0x0a);
+              chunk = nl >= 0 ? chunk.subarray(nl + 1) : Buffer.alloc(0);
+              curSkip = false;
+            }
+            const text = chunk.toString("utf8");
+            if (text) out.push(...text.split("\n").filter(Boolean));
+          }
+          this.offset = curOff;
+          if (first) this.truncated = trunc;
+          this.skipFirst = curSkip;
+          return out;
+        } catch {
+          // Fall through to readFile / TAIL_PY.
+        } finally {
+          await fh.close?.().catch(() => {});
+        }
+      }
+    }
+    // Fallback when fs.open is unavailable in the runtime: cap at 16 MiB.
+    if (typeof fs.readFile !== "function" || size > 16 * 1024 * 1024) return null;
     const raw = await fs.readFile(this.file).catch(() => null);
     if (!raw || typeof raw === "string") return null;
     const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
     const total = buf.length;
-    const first = this.offset === null;
-    let off = first ? Math.max(0, total - this.bytes) : (this.offset > total ? 0 : this.offset);
-    let skip = first ? off > 0 : this.skipFirst;
-    const trunc = first && off > 0;
+    off = first ? Math.max(0, total - this.bytes) : (this.offset > total ? 0 : this.offset);
+    skip = first ? off > 0 : this.skipFirst;
     const slice = buf.subarray(off, total);
     const cut = slice.lastIndexOf(0x0a);
     if (cut < 0) {

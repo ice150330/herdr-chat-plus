@@ -266,18 +266,25 @@ export default class Pane extends View {
     if (this.switching) return;
     if (!props()?.presentation && mode === "terminal") return;
     this.switching = true;
+    const targetTab = pair.tab ?? this.me()?.tab;
     cx.spawn(async (cx) => {
       try {
         if (typeof isAgyTerminal === "function" && isAgyTerminal(pair.term)) {
           await syncAgyRenameOnSwitch(pair.term).catch(() => false);
         }
+        const activeTab = typeof spaces === "function"
+          ? spaces().find((s) => s.active)?.tabs?.find((t) => t.active)?.id
+          : null;
+        if (activeTab && targetTab && activeTab !== targetTab) return;
         const target = { pane: pair.terminalPane ?? this.me()?.pane,
-          tab: pair.tab ?? this.me()?.tab, terminal: pair.term.address };
+          tab: targetTab, terminal: pair.term.address };
         if (mode === "chat") await openConversation(target);
         else await showTerminal(target);
       } catch (e) { notify({ title: "Couldn't switch view", body: String(e?.message ?? e), level: "error" }); }
-      this.switching = false;
-      cx.notify();
+      finally {
+        this.switching = false;
+        cx.notify();
+      }
     });
   }
 

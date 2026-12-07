@@ -4,6 +4,7 @@ import { Transcript, parseAgyModel, cleanAgyToolOutput } from "../mods/chat/pars
 import { toolDetails, withChanges } from "../mods/chat/activity.js";
 import { toolSummary } from "../mods/chat/display.js";
 import { liveSnapshot } from "../mods/chat/stream.js";
+import { CodexHandoff } from "../mods/chat/handoff.js";
 import { menuAtBottom } from "../mods/chat/prompt.js";
 import { conversationTitle, parseAgyHistoryRenames, saveAgyTitle } from "../mods/chat-pane/title.js";
 
@@ -517,4 +518,33 @@ test("parseAgyHistoryRenames extracts latest '/rename' per conversation from his
   const setShared = (_k, v) => Object.assign(shared, v);
   assert.equal(saveAgyTitle("t28", "Neon the King", shared, setShared, 300), true);
   assert.equal(shared.t28, "Neon the King");
+});
+
+test("Agy CodexHandoff does not duplicate a logged staged reply when a follow-up tool call keeps term working", () => {
+  const t = new Transcript("agy");
+  t.feed(JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\nFix bugs\n</USER_REQUEST>" }));
+  t.feed(JSON.stringify({
+    step_index: 1,
+    type: "PLANNER_RESPONSE",
+    thinking: "Checking parse.js",
+    content: "已经定位到 [parse.js](file:///repo/mods/chat/parse.js) 里的两处问题，接下来开始修改。",
+    tool_calls: [{ id: "tc-1", name: "edit_file", args: { Path: '"/repo/mods/chat/parse.js"' } }],
+  }));
+
+  // Terminal renders stripped/wrapped version of the same staged reply while the next tool runs.
+  const screen = [
+    "────────────────────────────────────────────────────────────",
+    "> Fix bugs",
+    "● Read parse.js",
+    "  已经定位到 parse.js 里的两处问题，接下来开始修改。",
+    "⠋  Editing file...",
+    "────────────────────────────────────────────────────────────",
+    ">",
+  ].join("\n");
+  const snap = liveSnapshot(screen, "agy");
+  assert.equal(snap.afterToolInBlock, false);
+  const handoff = new CodexHandoff();
+  const res = handoff.update(snap, { codexTurn: t.turnState, termStatus: "working", hasPriorAssistant: true });
+  assert.equal(res.streamText, null);
+  assert.equal(handoff.visibleStream(t.turnState), null);
 });

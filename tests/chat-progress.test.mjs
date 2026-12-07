@@ -275,7 +275,7 @@ test("Chat top-right HUD card renders project details, task steps, and toggles c
   assert.deepEqual(JSON.parse(JSON.stringify(runCalls.at(-1))), ["terminal.peek", { terminal: "t2" }]);
 });
 
-test("foldThoughtProcess collapses intermediate thinking/tools/commentary and preserves final reply and cards", () => {
+test("foldThoughtProcess collapses contiguous thinking/tools in chronological order without absorbing staged replies", () => {
   const entries = [
     { kind: "user", key: "u1", text: "Fix bug" },
     { kind: "thinking", key: "th1", text: "Checking files" },
@@ -291,14 +291,16 @@ test("foldThoughtProcess collapses intermediate thinking/tools/commentary and pr
   const folded = foldThoughtProcess(entries);
   assert.deepEqual(
     folded.map((e) => e.kind),
-    ["user", "thought_group", "assistant", "changes", "user", "assistant"],
+    ["user", "thought_group", "assistant", "thought_group", "assistant", "changes", "user", "assistant"],
   );
-  const group = folded[1];
-  assert.equal(group.thoughtCount, 2);
-  assert.equal(group.toolCount, 3);
-  assert.equal(group.noteCount, 1);
-  assert.equal(group.hasReply, true);
-  assert.equal(folded[2].key, "a1-final");
+  assert.equal(folded[1].thoughtCount, 1);
+  assert.equal(folded[1].toolCount, 2);
+  assert.equal(folded[1].hasReply, true);
+  assert.equal(folded[2].key, "a1-mid");
+  assert.equal(folded[3].thoughtCount, 1);
+  assert.equal(folded[3].toolCount, 1);
+  assert.equal(folded[3].hasReply, true);
+  assert.equal(folded[4].key, "a1-final");
 });
 
 test("extractSubagents collects live terminal trees and latest-turn tool sub-agents only", () => {

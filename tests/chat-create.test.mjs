@@ -51,3 +51,27 @@ test('changing machine cannot reuse a different machine space folder',()=>{
  const s={active:true,machine:'mini',folder:'/remote',tabs:[]};
  assert.equal(defaultFolder(s,[],null),'/home/local');assert.equal(defaultFolder(s,[],'other'),'');
 });
+
+test('new chat does not hijack active view or focus if user already switched to another tab while booting',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'chat-create-race-'));
+ try {
+  const log=join(dir,'calls.jsonl');
+  writeFileSync(join(dir,'herdr-app'),`#!/usr/bin/env node
+const fs=require('node:fs');const [,,verb,command,arg]=process.argv;
+if(verb==='ls'){console.log(JSON.stringify({spaces:[
+  {active:false,tabs:[{id:'tb-new',active:true,terminals:[{pane:'p-new',terminal:'t9'}]}]},
+  {active:true,tabs:[{id:'tb-other',active:true,terminals:[{pane:'p-other',terminal:'t1'}]}]},
+]}));process.exit(0);}
+const args=JSON.parse(arg);fs.appendFileSync(process.env.CHAT_TEST_LOG,JSON.stringify({command,args})+'\\n');
+if(command==='space.new')console.log(JSON.stringify({terminal:'t9',tab:'tb-new'}));
+else console.log(JSON.stringify({ok:true}));
+`,{mode:0o755});
+  const tree=JSON.parse(readFileSync(new URL('../layouts/chat.json',import.meta.url)));
+  execFileSync('python3',['-c',script,'{}',JSON.stringify(tree),JSON.stringify({started:true})],
+   {env:{...process.env,PATH:dir+':'+process.env.PATH,CHAT_TEST_LOG:log}});
+  const calls=readFileSync(log,'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls.map(c=>c.command),['space.new','layout.set']);
+  const find=(n,id)=>n.id===id?n:(n.children||[]).map(c=>find(c,id)).find(Boolean);
+  assert.equal(find(calls[1].args.layout,'conversation-view').active,'main');
+ }finally{rmSync(dir,{recursive:true,force:true});}
+});

@@ -138,3 +138,44 @@ test("syncPanel preserves chat-preview across space switches when present in pan
   tabs.syncPanel({id:"space-a"},{hidden:false},{active:"files",children:[{id:"files"}]},["files","changes"]);
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{command:"layout.hide",args:{id:"panel"}}]);
 });
+
+test("pending async layout.select when restoring a Chat tab is not overridden by leaveChat on the next redraw",()=>{
+  let active="a";
+  const termA={pane:"pa",tab:"a",terminal:"t1"};
+  const termB={pane:"pb",tab:"b",terminal:"t2"};
+  const pageA={id:"page-a",content:{props:{terminal:"t1",owner_tab:"a",owner_pane:"pa"}}};
+  const pageB={id:"page-b",content:{props:{terminal:"t2",owner_tab:"b",owner_pane:"pb"}}};
+  let tree={id:"conversation-view",active:"page-a",children:[pageA,pageB]};
+  const calls=[];
+  const find=(n,id)=>n.id===id?n:(n.children??[]).map(x=>find(x,id)).find(Boolean);
+  let asyncMode=false;
+  const ctx={
+    spaces:()=>[{active:true,tabs:[{id:active,active:true}]}],
+    panes:()=>[termA,termB],
+    layout:()=>tree,
+    activePage:t=>find(t,t.active),
+    pageMeta:p=>p?.content?.props,
+    findNode:find,
+    presentationPane:meta=>meta.owner_tab==="a"?termA:meta.owner_tab==="b"?termB:null,
+    div:()=>({}),
+    run:(command,args)=>{
+      calls.push({command,args});
+      if(!asyncMode && command==="layout.select") tree.active=args.child;
+    },
+  };
+  const render=runInNewContext(findSource+"const self={}; function frame(){"+framePrelude.replaceAll("this.","self.")+"} frame;",ctx);
+  // Seed tabViews for both tab a and tab b.
+  render();
+  active="b"; tree.active="page-b"; render();
+  active="a"; render();
+  assert.equal(tree.active,"page-a");
+  // Now switch back to tab b with async lag (tree.active is STILL page-a on frame 2).
+  calls.length=0;
+  asyncMode=true;
+  active="b";
+  render(); // Issues layout.select(page-b)
+  render(); // Redraw arrives before layout.select(page-b) lands: must NOT issue layout.select(main)!
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    {command:"layout.select",args:{stack:"conversation-view",child:"page-b"}},
+  ]);
+});

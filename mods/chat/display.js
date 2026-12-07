@@ -62,75 +62,39 @@ export function toolSummary(items, running = false) {
   return [...groups].map(([category,count]) => `${count} ${labels[category]?.[count === 1 ? 0 : 1] ?? category}`).join(" · ");
 }
 
-// ChatGPT-style turn folding: collapse intermediate thinking, tool calls, and
-// pre-tool commentary into one compact toggle above the preserved final reply.
+// Chronological ChatGPT-style folding: collapse each contiguous run of
+// thinking/tools in place without reordering or absorbing assistant replies.
 export function foldThoughtProcess(entries = []) {
   const out = [];
   let i = 0;
   while (i < entries.length) {
-    if (entries[i]?.kind === "user") {
-      out.push(entries[i]);
+    const e = entries[i];
+    if (e?.kind !== "thinking" && e?.kind !== "tools") {
+      out.push(e);
       i++;
       continue;
     }
-    // Collect one assistant turn slice up to the next user prompt.
-    const turnStart = i;
-    while (i < entries.length && entries[i]?.kind !== "user") i++;
-    const turn = entries.slice(turnStart, i);
-
-    const hasProcess = turn.some((e) => e.kind === "thinking" || e.kind === "tools");
-    if (!hasProcess) {
-      out.push(...turn);
-      continue;
+    const steps = [];
+    while (i < entries.length && (entries[i]?.kind === "thinking" || entries[i]?.kind === "tools")) {
+      steps.push(entries[i]);
+      i++;
     }
-
-    // Preserve the final assistant reply (and any cards/changes/questions/errors/outputs/notes).
-    let lastAssistantIdx = -1;
-    for (let k = turn.length - 1; k >= 0; k--) {
-      if (turn[k]?.kind === "assistant") { lastAssistantIdx = k; break; }
-    }
-    let lastProcessIdx = -1;
-    for (let k = turn.length - 1; k >= 0; k--) {
-      if (turn[k]?.kind === "thinking" || turn[k]?.kind === "tools") { lastProcessIdx = k; break; }
-    }
-
-    const processSteps = [];
-    const preserved = [];
-    for (let k = 0; k < turn.length; k++) {
-      const e = turn[k];
-      const isProcess = e.kind === "thinking" || e.kind === "tools";
-      const isIntermediateCommentary = e.kind === "assistant" && k < lastProcessIdx && k !== lastAssistantIdx;
-      if (isProcess || isIntermediateCommentary) {
-        processSteps.push(e);
-      } else {
-        preserved.push(e);
-      }
-    }
-
-    if (!processSteps.length) {
-      out.push(...turn);
-      continue;
-    }
-
     let thoughtCount = 0;
     let toolCount = 0;
-    let noteCount = 0;
-    for (const step of processSteps) {
+    for (const step of steps) {
       if (step.kind === "thinking") thoughtCount++;
       else if (step.kind === "tools") toolCount += step.items?.length ?? 1;
-      else if (step.kind === "assistant") noteCount++;
     }
-    const groupKey = `thought-group-${processSteps[0].key}`;
+    const next = entries[i];
     out.push({
       kind: "thought_group",
-      key: groupKey,
-      steps: processSteps,
+      key: `thought-group-${steps[0].key}`,
+      steps,
       thoughtCount,
       toolCount,
-      noteCount,
-      hasReply: lastAssistantIdx >= 0,
+      noteCount: 0,
+      hasReply: next?.kind === "assistant",
     });
-    out.push(...preserved);
   }
   return out;
 }

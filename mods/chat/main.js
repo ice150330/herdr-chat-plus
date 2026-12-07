@@ -116,6 +116,7 @@ def find(node, id):
         found = find(child, id)
         if found is not None: return found
 opened = call("space.new", spec)
+listing = None
 for attempt in range(40):
     listing = json.loads(subprocess.check_output([cli, "ls"], text=True))
     targets = [p for s in listing["spaces"] for t in s["tabs"] if t["id"] == opened["tab"]
@@ -123,6 +124,9 @@ for attempt in range(40):
     if len(targets) == 1: break
     time.sleep(.1)
 else: raise RuntimeError("The new terminal pane did not appear")
+active_tabs = [t["id"] for s in (listing or {}).get("spaces", []) if s.get("active")
+               for t in s.get("tabs", []) if t.get("active")]
+still_active = (not active_tabs) or (opened["tab"] in active_tabs)
 local = lambda value: value.rsplit("/", 1)[-1]
 meta = {**extra, "presentation": True, "terminal": local(opened["terminal"]),
         "owner_tab": local(opened["tab"]), "owner_pane": local(targets[0]["pane"])}
@@ -139,9 +143,11 @@ for child in page["children"]:
     if child.get("content", {}).get("mod") in ("chat", "chat-pane"):
         child["content"]["props"] = meta
 stack["children"].append(page)
-stack["active"] = page["id"]
+if still_active:
+    stack["active"] = page["id"]
 call("layout.set", {"layout": tree})
-call("chat.focus", {})
+if still_active:
+    call("chat.focus", {})
 print(json.dumps(opened))
 `;
 
@@ -841,7 +847,7 @@ export default class Chat extends View {
       if (!(await copyText(text))) return notify({ title: "No clipboard tool", body: "Install wl-clipboard or xclip to copy", level: "warning", timeout: 4000 });
       this.copied = id;
       cx.notify();
-      await exec("sh", ["-c", "sleep 1.5"]);
+      await sleep(cx, 1500);
       if (this.copied === id) { this.copied = null; cx.notify(); }
     });
   }
@@ -879,7 +885,7 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       const r = await hc(["send", con.terminal, shellCommands(code)]);
       if (r.code !== 0) this.error = `Couldn't run it in ${con.terminal}: ${r.stderr.trim() || "hc send failed"}`;
-      await exec("sh", ["-c", "sleep 1.5"]);
+      await sleep(cx, 1500);
       if (this.ran === id) this.ran = null;
       cx.notify();
     });
@@ -950,14 +956,26 @@ export default class Chat extends View {
 
   // Whether the log already has this reply text (in this turn).
   logged(text) {
-    const norm = (x) => (x ?? "").replace(/[\s*_`#>]+/g, " ").trim();
+    const norm = (x) => (x ?? "")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/^\s*(?:#{1,6}\s+|[-*•◦▸]\s+)/gm, "")
+      .replace(/[\s*_`#~>]+/g, " ")
+      .trim();
+    const compact = (x) => norm(x).replace(/\s+/g, "");
     // The start or the end: a long reply can be partly off the terminal's screen.
-    const n = norm(text), head = n.slice(0, 80), tail = n.slice(-80);
+    const n = norm(text);
+    if (!n) return false;
+    const head = n.slice(0, 80), tail = n.slice(-80);
+    const cn = compact(text), cHead = cn.slice(0, 50), cTail = cn.slice(-50);
     const ents = this.t?.entries ?? [];
     for (let i = ents.length - 1; i >= 0 && ents[i].kind !== "user"; i--) {
       if (ents[i].kind !== "assistant") continue;
       const e = norm(ents[i].text);
       if (e.includes(head) || e.includes(tail)) return true;
+      if (cn.length >= 20) {
+        const ce = compact(ents[i].text);
+        if (ce.includes(cn) || ce.includes(cHead) || ce.includes(cTail)) return true;
+      }
     }
     return false;
   }
@@ -965,8 +983,9 @@ export default class Chat extends View {
   // The streamed reply, unless the log already has it.
   streamShown() {
     const kind = this.t?.kind ?? agentKind(this.terminal());
-    if ((kind === "codex" || kind === "claude") && this.codexHandoff) {
-      return this.codexHandoff.visibleStream(this.t?.turnState ?? this.t?.codexTurn) ?? null;
+    if ((kind === "codex" || kind === "claude" || kind === "agy") && this.codexHandoff) {
+      const vis = this.codexHandoff.visibleStream(this.t?.turnState ?? this.t?.codexTurn);
+      return vis && !this.logged(vis) ? vis : null;
     }
     return this.stream && !this.logged(this.stream) ? this.stream : null;
   }
@@ -1873,6 +1892,7 @@ export default class Chat extends View {
     }
     this.sig = null;
     this.file = null;
+    this.agyRelocate = false;
     this.t = null;
     this.activeTail = null;
     this.codexHandoff?.reset();
@@ -1982,7 +2002,7 @@ export default class Chat extends View {
     if (seen) cx.spawn(async cx => { await seen; cx.notify(); });
     this.loadCmds(term, kind, cx);
     this.loadUsageLimits(term, kind, cx);
-    if (kind === "agy" && term?.state === "live") this.readMode(cx);
+    if (kind === "agy" && term?.state === "live" && visible) this.readMode(cx);
     if (kind && term?.status === "working") {
       if (kind === "codex" || kind === "claude") this.ensureFollow(kind, cx, 0);
       else if (!this.streamLoop) this.follow(kind, cx);
@@ -1990,8 +2010,10 @@ export default class Chat extends View {
     const sig = term && kind ? `${kind}:${term.address}:${term.foreground?.pid}` : null;
     this.ticks++;
     const titleChanged = titleIdentity && !titleMatchesFile(titleIdentity, this.file);
-    if (sig && !this.locating && (sig !== this.sig || titleChanged || this.ticks % 3 === 0 || !this.file)) {
+    const agyLocked = kind === "agy" && Boolean(this.file) && sig === this.sig && !this.agyRelocate;
+    if (sig && !this.locating && !agyLocked && (sig !== this.sig || titleChanged || this.agyRelocate || this.ticks % 3 === 0 || !this.file)) {
       this.locating = true;
+      this.agyRelocate = false;
       const epoch = this.bindingEpoch;
       cx.spawn(async (cx) => {
         const capturedTitle = kind === "codex" ? codexTitleIdentity(term)?.prefix ?? null : null;
@@ -2091,19 +2113,30 @@ export default class Chat extends View {
     } else if (this.t && ["idle", "done", "error"].includes(term?.status) && !this.panelLive()) {
       // A menu the agent opens on its own once a turn ends (an offer, a setup
       // form) doesn't report "blocked": only the screen shows it.
-      const seq = ++this.screenSeq;
-      cx.spawn(async (cx) => {
-        const r = await hc(["read", this.term, "--lines", "40"]);
-        if (seq !== this.screenSeq) return;
-        const screen = r.stdout.replace(/\s+$/, "");
-        const ask = menuAtBottom(screen);
-        if (!ask && !this.idleAsk) return;
-        if (!ask && this.error === ASK_FIRST) this.error = null;
-        this.idleAsk = ask;
-        this.screen = ask ? screen : null;
-        this.syncAsking?.();
-        cx.notify();
-      });
+      // Skip polling hidden background tabs and throttle steady-state idle probes.
+      const now = Date.now();
+      const steadyIdle = !this.idleAsk
+        && this.lastIdleProbeStatus === term?.status
+        && this.lastIdleProbeTurn === term?.turn
+        && now - (this.lastIdleProbeAt ?? 0) < 10000;
+      if (visible && !steadyIdle) {
+        this.lastIdleProbeStatus = term?.status;
+        this.lastIdleProbeTurn = term?.turn;
+        this.lastIdleProbeAt = now;
+        const seq = ++this.screenSeq;
+        cx.spawn(async (cx) => {
+          const r = await hc(["read", this.term, "--lines", "40"]);
+          if (seq !== this.screenSeq) return;
+          const screen = r.stdout.replace(/\s+$/, "");
+          const ask = menuAtBottom(screen);
+          if (!ask && !this.idleAsk) return;
+          if (!ask && this.error === ASK_FIRST) this.error = null;
+          this.idleAsk = ask;
+          this.screen = ask ? screen : null;
+          this.syncAsking?.();
+          cx.notify();
+        });
+      }
     } else if (this.t && term?.state === "live" && this.hasOpenInteractiveQuestion() && !this.panelLive()) {
       // Interactive TUI question tools (ask_question, request_user_input) may
       // keep term.status as "working" while showing a live picker in the terminal.
@@ -2877,6 +2910,7 @@ export default class Chat extends View {
       return cx.notify();
     }
     // Slash commands and ! lines are logged as notes, not messages: no bubble for them.
+    if (/^\/(?:new|resume|clear|fork)\b/i.test(text)) this.agyRelocate = true;
     let directPending = null;
     if (!/^[\/!]/.test(text)) {
       directPending = { text, files: files.length, attachments, users: this.userCount(),
@@ -3174,8 +3208,13 @@ export default class Chat extends View {
       changes: changes?.map(file => ({...file, file: fileLink(file.path, term?.foreground?.cwd ?? term?.cwd ?? pane?.cwd, true)?.file ?? file.path})) ?? null,
       mode: change ? "diff" : /\.(md|markdown|mdown)$/i.test(target.file) ? "preview" : "source",
       collapseOthers, revision: Date.now()}});
+    const ownerTab = pane?.tab;
     cx.spawn(async () => {
       try {
+        const activeTab = typeof spaces === "function"
+          ? spaces().find((s) => s.active)?.tabs?.find((tab) => tab.active)?.id
+          : null;
+        if (ownerTab && activeTab && activeTab !== ownerTab) return;
         const current = layout();
         const find = (node, id) => node?.id === id ? node : (node?.children ?? []).map(child => find(child, id)).find(Boolean);
         if (!find(current, "chat-preview")) await herdr("layout.set", {layout: previewLayout(current)});
@@ -4066,13 +4105,25 @@ export default class Chat extends View {
     const changes = this.cachedSessionChanges ?? { count: 0, added: null, removed: null, files: [] };
     const usageSnap = typeof this.currentUsageSnapshot === "function" ? this.currentUsageSnapshot() : null;
     const quota = typeof quotaSummary === "function" ? quotaSummary(usageSnap) : null;
-    const subagents = typeof extractSubagents === "function"
-      ? extractSubagents({
+    let subagents = [];
+    if (typeof extractSubagents === "function") {
+      const allTerms = typeof terminals === "function" ? terminals() : [];
+      const entries = this.t?.entries ?? [];
+      let childSig = "";
+      for (const x of allTerms) {
+        if (x?.parent) childSig += `${x.address}:${x.parent}:${x.state}:${x.status}:${x.title ?? ""}|`;
+      }
+      const subKey = `${this.term ?? ""}|${this.displayRevision ?? 0}|${entries.length}|${childSig}`;
+      if (this.cachedSubagentsKey !== subKey) {
+        this.cachedSubagentsKey = subKey;
+        this.cachedSubagents = extractSubagents({
           termAddress: this.term,
-          allTerminals: typeof terminals === "function" ? terminals() : [],
-          entries: this.t?.entries ?? [],
-        })
-      : [];
+          allTerminals: allTerms,
+          entries,
+        });
+      }
+      subagents = this.cachedSubagents ?? [];
+    }
     const activeSubCount = subagents.filter((s) => s.status === "working" || s.status === "blocked").length;
     const info = projectSummary({
       space,
@@ -4358,10 +4409,14 @@ export default class Chat extends View {
       });
     }
     const copyAtChange = new Map(), deferCopy = new Set();
+    let lastSpeaker = null;
     for (let index = 0; index < shown.length; index++) {
-      if (shown[index].kind !== "changes") continue;
-      const reply = shown.slice(0, index).reverse().find(entry => entry.kind === "assistant" || entry.kind === "user");
-      if (reply?.kind === "assistant") { copyAtChange.set(shown[index].key, reply); deferCopy.add(reply.key); }
+      const e = shown[index];
+      if (e.kind === "assistant" || e.kind === "user") { lastSpeaker = e; continue; }
+      if (e.kind === "changes" && lastSpeaker?.kind === "assistant") {
+        copyAtChange.set(e.key, lastSpeaker);
+        deferCopy.add(lastSpeaker.key);
+      }
     }
     const rendered = withPending(shown, this.pending);
     const lastRendered = rendered.at(-1);
@@ -4369,7 +4424,15 @@ export default class Chat extends View {
     const runMt = streamText ? 8 : streamMt;
     const hasOutline = typeof promptItems === "function" && typeof promptOffsets === "function"
       && typeof jumpOffset === "function" && typeof activePromptKey === "function";
-    const prompts = hasOutline ? promptItems(ents, start) : [];
+    let prompts = [];
+    if (hasOutline) {
+      if (this.cachedPromptsSource !== ents || this.cachedPromptsStart !== start) {
+        this.cachedPromptsSource = ents;
+        this.cachedPromptsStart = start;
+        this.cachedPrompts = promptItems(ents, start);
+      }
+      prompts = this.cachedPrompts;
+    }
     const hasRail = prompts.length > 0 && this.width >= 320;
     const hasBanner = start > 0 || (start === 0 && Boolean(this.truncated));
     if (!hasBanner) this.bannerH = 0;

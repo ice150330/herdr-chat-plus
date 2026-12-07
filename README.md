@@ -13,7 +13,10 @@ Based on [naruse/herdr-chat](https://github.com/naruse/herdr-chat). The original
 - **Chat and TUI, one agent.** Switch views of the same Claude Code, Codex, or Antigravity (Agy) terminal, including agents on remote machines.
 - **Files and changes beside the conversation.** Preview Markdown, source files and recorded diffs in a sidebar; hover a changed file for a quick diff preview.
 - **Follow-ups without interrupting.** Queue messages while the agent works, send a selected message instantly, and retry failed deliveries.
-- **A comfortable native chat UI.** Rich Markdown, attachments, image preview with zoom and copy, and matching Catppuccin light and dark themes.
+- **A comfortable native chat UI.** Rich Markdown, attachments, image preview with zoom and copy, and fully opaque Atom One Dark / One Light themes (plus Catppuccin).
+- **ChatGPT-style prompt rail & turn thought folding.** Left prompt outline rail with a smooth floating preview bubble and quick jump; each turn collapses intermediate thinking, tool calls, and staged updates into one master `Thought` toggle above the final reply, expanding in strict chronological order with staged updates visible by default and individual thinking blocks collapsed on demand.
+- **Floating project, quota, task & sub-agent HUD.** Top-right collapsible HUD card displaying workspace/branch/model/context usage, 5h/7d account quotas, live task progress (`TodoWrite`, `update_plan`, `update_steps`), and a conditional Sub-Agents card below when sub-agents are active.
+- **Reliable interactive prompts & long-session stability.** Paced key dispatch and screen re-read for single/multi-select and multi-question TUI dialogs; race-free multi-session tab switching and Agy session lock; UTF-8 safe history windows, oversized JSONL line protection, viewport culling, and automatic reload recovery for long conversations.
 
 ### Multiple routes to one machine
 
@@ -23,12 +26,12 @@ In **Settings → Machines**, save multiple SSH addresses or aliases for the sam
 
 ## Install and update
 
-Requirements: Herdr App, Python 3.9+, and Claude Code, Codex, or Antigravity (Agy) on the machine running the agent. Development checks currently use **Herdr App 0.1.15 on macOS**. This is a development snapshot, not a validated cross-platform release.
+Requirements: Herdr App, Python 3.9+, and Claude Code, Codex, or Antigravity (Agy) on the machine running the agent. Development checks currently use **Herdr App 0.1.20 on macOS**. This is a development snapshot, not a validated cross-platform release.
 
-Project repository: [AIPIXZ/herdr-chat-plus](https://github.com/AIPIXZ/herdr-chat-plus).
+Project repository: [ice150330/herdr-chat-plus](https://github.com/ice150330/herdr-chat-plus) (forked from [AIPIXZ/herdr-chat-plus](https://github.com/AIPIXZ/herdr-chat-plus)).
 
 ```sh
-git clone https://github.com/AIPIXZ/herdr-chat-plus.git
+git clone https://github.com/ice150330/herdr-chat-plus.git
 cd herdr-chat-plus
 python3 scripts/install.py --install
 ```

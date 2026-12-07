@@ -82,7 +82,7 @@ export async function locate(term, kind) {
 // multi-byte character at the tail boundary never shifts future offsets, and
 // cap each read well below Herdr's 8 MiB exec stdout limit.
 export const TAIL_PY = `
-import os, sys
+import json, os, sys
 path, off, budget, skip, cap = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1", int(sys.argv[5])
 size = os.path.getsize(path)
 trunc = False
@@ -93,15 +93,34 @@ if off < 0:
 elif off > size:
     off = 0
     skip = False
+MAX_LINE = 2 * 1024 * 1024
 end = min(size, off + cap)
 with open(path, "rb") as f:
     f.seek(off)
     data = f.read(max(0, end - off))
-    while end < size and b"\\n" not in data and len(data) < 6 * 1024 * 1024:
-        extra = f.read(min(1024 * 1024, size - end))
-        if not extra: break
-        data += extra
-        end += len(extra)
+    if b"\\n" not in data and end < size:
+        # Advance cleanly across an oversized single JSONL record (e.g. giant
+        # base64 or tool dump) instead of stalling or exceeding stdout caps.
+        scan = end
+        found_nl = -1
+        while scan < size and scan - off < 64 * 1024 * 1024:
+            step = f.read(min(1024 * 1024, size - scan))
+            if not step: break
+            idx = step.find(b"\\n")
+            if idx >= 0:
+                found_nl = (scan - off) + idx
+                if len(data) + idx <= 4 * 1024 * 1024:
+                    data += step[:idx + 1]
+                break
+            if len(data) < 4 * 1024 * 1024:
+                data += step
+            scan += len(step)
+        if found_nl >= 0 and b"\\n" not in data:
+            # Oversized record (>4 MiB): skip past it safely while keeping offset monotonic.
+            off += found_nl + 1
+            skip = False
+            sys.stdout.write(f"{off} {int(trunc)} {int(skip)} {size}\\n")
+            sys.exit(0)
 cut = data.rfind(b"\\n")
 if cut < 0:
     sys.stdout.write(f"{off} {int(trunc)} {int(skip)} {size}\\n")
@@ -111,6 +130,21 @@ off += cut + 1
 if skip:
     chunk = chunk.split(b"\\n", 1)[1]
     skip = False
+if len(chunk) > MAX_LINE:
+    slim = []
+    for raw_line in chunk.splitlines():
+        if len(raw_line) > MAX_LINE:
+            try:
+                obj = json.loads(raw_line)
+                if obj.get("type") == "compacted":
+                    raw_line = b'{"type":"compacted"}'
+                elif isinstance(obj.get("content"), str) and len(obj["content"]) > 200000:
+                    obj["content"] = obj["content"][:200000] + "\\n...[truncated huge output]"
+                    raw_line = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            except Exception:
+                continue
+        slim.append(raw_line)
+    chunk = b"\\n".join(slim) + (b"\\n" if slim else b"")
 sys.stdout.write(f"{off} {int(trunc)} {int(skip)} {size}\\n")
 sys.stdout.write(chunk.decode("utf-8", errors="replace"))
 `;
@@ -223,7 +257,7 @@ export class Tail {
       const r = await exec("python3", [
         "-c", TAIL_PY, this.file, String(first ? -1 : this.offset),
         String(this.bytes), this.skipFirst ? "1" : "0", String(TAIL_CHUNK_BYTES),
-      ], { on: this.on });
+      ], { on: this.on, timeout: 60000 });
       if (r.code !== 0) throw new Error(r.stderr.trim() || "can't read the session log");
       const nl = r.stdout.indexOf("\n");
       const [nextOff, trunc, nextSkip, fileSize] = (nl < 0 ? r.stdout : r.stdout.slice(0, nl)).trim().split(" ").map(Number);

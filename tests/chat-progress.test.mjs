@@ -275,32 +275,50 @@ test("Chat top-right HUD card renders project details, task steps, and toggles c
   assert.deepEqual(JSON.parse(JSON.stringify(runCalls.at(-1))), ["terminal.peek", { terminal: "t2" }]);
 });
 
-test("foldThoughtProcess collapses contiguous thinking/tools in chronological order without absorbing staged replies", () => {
-  const entries = [
+test("foldThoughtProcess creates ONE master ChatGPT toggle per turn while preserving strict chronological interleaving inside", () => {
+  const raw = [
     { kind: "user", key: "u1", text: "Fix bug" },
-    { kind: "thinking", key: "th1", text: "Checking files" },
-    { kind: "tools", key: "tl1", items: [{ name: "Read" }, { name: "Grep" }] },
-    { kind: "assistant", key: "a1-mid", text: "Let me edit the file now." },
-    { kind: "thinking", key: "th2", text: "Applying fix" },
-    { kind: "tools", key: "tl2", items: [{ name: "Bash" }] },
+    { kind: "thinking", key: "th1", text: "Step 1: inspect" },
+    { kind: "tools", key: "tl1", items: [{ name: "Read" }] },
+    { kind: "thinking", key: "th2", text: "Step 2: edit" },
+    { kind: "tools", key: "tl2", items: [{ name: "Edit" }] },
+    { kind: "assistant", key: "a1-mid", text: "Let me run tests now." },
+    { kind: "thinking", key: "th3", text: "Step 3: verify" },
+    { kind: "tools", key: "tl3", items: [{ name: "Bash" }] },
     { kind: "assistant", key: "a1-final", text: "Done! Fixed the bug." },
-    { kind: "changes", key: "ch1", files: [{ path: "/repo/a.js" }] },
     { kind: "user", key: "u2", text: "Thanks" },
     { kind: "assistant", key: "a2", text: "You are welcome!" },
   ];
-  const folded = foldThoughtProcess(entries);
+  // Simulate withChanges() coalescing thoughts+tools and appending a changes card.
+  const display = [
+    raw[0],
+    { kind: "thinking", key: "th1", text: "Step 1: inspect\n\nStep 2: edit" },
+    { kind: "tools", key: "tl1", items: [{ name: "Read" }] },
+    raw[5],
+    raw[6],
+    raw[7],
+    raw[8],
+    { kind: "changes", key: "ch1", files: [{ path: "/repo/a.js" }] },
+    raw[9],
+    raw[10],
+  ];
+  const folded = foldThoughtProcess(display, raw);
+  // Top level: ONE master thought_group per turn above final reply & changes card.
   assert.deepEqual(
     folded.map((e) => e.kind),
-    ["user", "thought_group", "assistant", "thought_group", "assistant", "changes", "user", "assistant"],
+    ["user", "thought_group", "assistant", "changes", "user", "assistant"],
   );
-  assert.equal(folded[1].thoughtCount, 1);
-  assert.equal(folded[1].toolCount, 2);
-  assert.equal(folded[1].hasReply, true);
-  assert.equal(folded[2].key, "a1-mid");
-  assert.equal(folded[3].thoughtCount, 1);
-  assert.equal(folded[3].toolCount, 1);
-  assert.equal(folded[3].hasReply, true);
-  assert.equal(folded[4].key, "a1-final");
+  const group = folded[1];
+  assert.equal(group.thoughtCount, 3);
+  assert.equal(group.toolCount, 3);
+  assert.equal(group.noteCount, 1);
+  assert.equal(group.hasReply, true);
+  assert.equal(folded[2].key, "a1-final");
+  // Inside expanded master toggle: strict chronological interleaving (NOT all thoughts before all tools!).
+  assert.deepEqual(
+    group.steps.map((s) => `${s.kind}:${s.key}`),
+    ["thinking:th1", "tools:tl1", "thinking:th2", "tools:tl2", "assistant:a1-mid", "thinking:th3", "tools:tl3"],
+  );
 });
 
 test("extractSubagents collects live terminal trees and latest-turn tool sub-agents only", () => {
@@ -357,4 +375,69 @@ test("parseQuotaFromScreen, formatResetCountdown, and quotaSummary handle Agy/Co
   assert.equal(summary.sevenDay.remainingPct, 25);
   assert.equal(summary.sevenDay.tone, "warn");
   assert.equal(summary.sevenDay.resetText, "1d 2h");
+});
+
+test("thoughtGroupView expands staged outputs by default while keeping individual thinking blocks collapsed until clicked", () => {
+  const source = readFileSync(new URL("../mods/chat/main.js", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?;\n/gm, "")
+    .replace("export default class Chat", "class Chat");
+  const elements = new Map();
+  function element() {
+    const state = { id: null, click: null };
+    const proxy = new Proxy({}, {
+      get(_t, key) {
+        if (key === "__state") return state;
+        return (...args) => {
+          if (key === "id") { state.id = args[0]; elements.set(args[0], state); }
+          else if (key === "when" && args[0]) args[1](proxy);
+          else if (key === "on_click") state.click = args[0];
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  }
+  const Chat = runInNewContext(source + "\nChat", {
+    View: class {},
+    appWindow: () => ({ platform: "macos" }),
+    div: element,
+    v_flex: element,
+    h_flex: element,
+    svg: element,
+    summaryLine: (text) => String(text ?? "").split(/\r?\n/).find((l) => l.trim())?.trim() ?? "",
+  });
+  const markdownCalls = [];
+  const view = Object.create(Chat.prototype);
+  Object.assign(view, {
+    open: new Set(["thought-group-th1"]),
+    terminal: () => ({ status: "idle" }),
+    tools: () => element(),
+    markdown: (id, text) => { markdownCalls.push({ id, text }); return element(); },
+  });
+  const group = {
+    kind: "thought_group",
+    key: "thought-group-th1",
+    thoughtCount: 2,
+    toolCount: 1,
+    noteCount: 1,
+    hasReply: true,
+    steps: [
+      { kind: "thinking", key: "th1", text: "First detailed internal thought" },
+      { kind: "assistant", key: "a1", text: "阶段一已完成，准备下一步。" },
+      { kind: "thinking", key: "th2", text: "Second internal thought" },
+    ],
+  };
+
+  view.thoughtGroupView(group, {}, false);
+  // Staged assistant output is shown by default; individual thinking blocks are collapsed by default.
+  assert.ok(elements.has("tg-think-toggle-th1"));
+  assert.ok(elements.has("tg-think-toggle-th2"));
+  assert.ok(elements.has("tg-note-row-a1"));
+  assert.deepEqual(markdownCalls.map((m) => m.id), ["tg-note-a1"]);
+
+  // Clicking the first thinking toggle expands ONLY that thinking block.
+  markdownCalls.length = 0;
+  elements.get("tg-think-toggle-th1").click({}, { notify() {} });
+  view.thoughtGroupView(group, {}, false);
+  assert.deepEqual(markdownCalls.map((m) => m.id), ["tg-think-th1", "tg-note-a1"]);
 });

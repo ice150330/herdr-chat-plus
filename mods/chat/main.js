@@ -2010,8 +2010,12 @@ export default class Chat extends View {
     const sig = term && kind ? `${kind}:${term.address}:${term.foreground?.pid}` : null;
     this.ticks++;
     const titleChanged = titleIdentity && !titleMatchesFile(titleIdentity, this.file);
-    const agyLocked = kind === "agy" && Boolean(this.file) && sig === this.sig && !this.agyRelocate;
-    if (sig && !this.locating && !agyLocked && (sig !== this.sig || titleChanged || this.agyRelocate || this.ticks % 3 === 0 || !this.file)) {
+    const sessionLocked = Boolean(this.file)
+      && (kind !== "codex" || this.sessionResolved)
+      && sig === this.sig
+      && !titleChanged
+      && !this.agyRelocate;
+    if (sig && !this.locating && !sessionLocked && (sig !== this.sig || titleChanged || this.agyRelocate || this.ticks % 3 === 0 || !this.file)) {
       this.locating = true;
       this.agyRelocate = false;
       const epoch = this.bindingEpoch;
@@ -2320,10 +2324,45 @@ export default class Chat extends View {
         this.historyLoading = false;
         this.error = String(error?.message ?? error);
         cx.notify();
-        if (!previousTail) return;
-        tail = previousTail;
-        this.historyTail = tail;
-        tailState.tail = tail;
+        if (previousTail) {
+          tail = previousTail;
+          this.historyTail = tail;
+          tailState.tail = tail;
+        } else {
+          // Initial load failed (e.g. transient I/O or timeout on a large log):
+          // retry with backoff instead of leaving the conversation empty forever.
+          for (const waitMs of [1500, 3000, 5000]) {
+            await sleep(cx, waitMs);
+            if (gen !== this.gen) return;
+            try {
+              tail = new Tail(file, on, this.historyBytes);
+              let retryLines;
+              if (kind === "codex") {
+                const initial = await inheritedHistory(file, on, this.historyBytes);
+                tail.offset = initial.offset;
+                tail.truncated = initial.truncated;
+                retryLines = initial.lines;
+              } else {
+                retryLines = await tail.read();
+              }
+              if (gen !== this.gen) return;
+              this.historyTail = tail;
+              tailState.tail = tail;
+              for (const line of retryLines) this.t.feed(line);
+              this.truncated = tail.truncated;
+              this.error = null;
+              this.grew = true;
+              this.syncAsking?.();
+              if (this.chatVisible()) { this.cacheShown(cx); cx.notify(); }
+              break;
+            } catch (retryErr) {
+              if (gen !== this.gen) return;
+              this.error = String(retryErr?.message ?? retryErr);
+              cx.notify();
+            }
+          }
+          if (this.error) return;
+        }
       }
       tailState.ready = true;
       while (gen === this.gen) {
@@ -2784,13 +2823,16 @@ export default class Chat extends View {
     const entries = this.t?.entries ?? [];
     // Streaming replies/tools mutate in place; only new entries change the
     // settings projection. Avoid walking the full history on hover or resize.
-    if (this.displaySource !== entries || this.displayCount !== entries.length || this.displayRevision !== this.t?.revision) {
+    const isWorking = typeof this.terminal === "function" && this.terminal()?.status === "working";
+    if (this.displaySource !== entries || this.displayCount !== entries.length || this.displayRevision !== this.t?.revision || this.displayWorking !== isWorking) {
       this.displaySource = entries;
       this.displayCount = entries.length;
       this.displayRevision = this.t?.revision;
-      this.displayEntries = withChanges(compactSettings(entries));
+      this.displayWorking = isWorking;
+      const compacted = compactSettings(entries);
+      this.displayEntries = withChanges(compacted);
       this.foldedEntries = typeof foldThoughtProcess === "function"
-        ? foldThoughtProcess(this.displayEntries)
+        ? foldThoughtProcess(this.displayEntries, compacted, { working: isWorking })
         : this.displayEntries;
       this.cachedTasks = typeof extractTasks === "function" ? extractTasks(entries) : null;
       this.cachedSessionChanges = typeof summarizeSessionChanges === "function" ? summarizeSessionChanges(this.displayEntries) : null;
@@ -3328,6 +3370,7 @@ export default class Chat extends View {
     const parts = [];
     if (e.thoughtCount > 1) parts.push(`${e.thoughtCount} thoughts`);
     if (e.toolCount > 0) parts.push(`${e.toolCount} ${e.toolCount === 1 ? "tool" : "tools"}`);
+    if (e.noteCount > 0) parts.push(`${e.noteCount} ${e.noteCount === 1 ? "update" : "updates"}`);
     const label = working
       ? (e.toolCount > 0 ? `Thinking · ${e.toolCount} ${e.toolCount === 1 ? "tool" : "tools"}` : "Thinking…")
       : (parts.length ? `Thought · ${parts.join(" · ")}` : "Thought");
@@ -3342,14 +3385,27 @@ export default class Chat extends View {
       .when(open, (el) => el.child(v_flex().mt(6).pl(12).py(2).gap(8).border_l(2).border_color(t.border)
         .children((e.steps ?? []).map((step, idx) => {
           if (step.kind === "thinking") {
-            return div().w_full().min_w(0).text_size(12.5).line_height("20px").text_color(t.muted)
-              .child(this.markdown(`tg-think-${step.key ?? idx}`, step.text ?? ""));
+            const subId = `tg-think-toggle-${step.key ?? idx}`;
+            const subOpen = this.open.has(subId);
+            const preview = summaryLine(step.text ?? "");
+            return v_flex().w_full().min_w(0)
+              .child(h_flex().id(subId).w_full().min_w(0).px(6).py(3).gap(6).items_center().rounded(6)
+                .cursor_pointer().text_size(12).text_color(subOpen ? t.foreground : t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.muted))
+                .on_click((_ev, cx) => this.toggleCard(subId, cx, subOpen))
+                .child(div().flex_none().font_medium().child("Thought"))
+                .when(Boolean(preview) && !subOpen, (row) => row.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(preview)))
+                .child(svg(`mods/chat/icons/${subOpen ? "chevron-down" : "chevron"}.svg`).size(11).flex_none().text_color(t.dim)))
+              .when(subOpen, (row) => row.child(div().mt(4).mb(2).pl(10).border_l(2).border_color(t.border)
+                .text_size(12.5).line_height("20px").text_color(t.muted)
+                .child(this.markdown(`tg-think-${step.key ?? idx}`, step.text ?? ""))));
           }
           if (step.kind === "tools") {
             return this.tools(step, t, false);
           }
           if (step.kind === "assistant") {
-            return div().w_full().min_w(0).text_size(13).line_height("21px").text_color(t.muted)
+            return div().id(`tg-note-row-${step.key ?? idx}`).w_full().min_w(0).py(2)
+              .text_size(13.5).line_height("22px").text_color(t.foreground)
               .child(this.markdown(`tg-note-${step.key ?? idx}`, step.text ?? ""));
           }
           return div();
@@ -5012,7 +5068,14 @@ export default class Chat extends View {
       .when((status === "blocked" || Boolean(this.idleAsk)) && Boolean(this.t), (el) => el.child(h_flex().w_full().justify_center()
         .child(div().w_full().max_w(900).child(this.promptBox("The agent is asking:", t)))))
       .when(Boolean(this.error), (el) => el.child(h_flex().w_full().justify_center()
-        .child(div().w_full().max_w(900).px(6).text_size(11.5).text_color(t.blocked).child(this.error))))
+        .child(h_flex().w_full().max_w(900).px(6).gap(8).items_center()
+          .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.blocked).child(this.error))
+          .when(!this.t?.entries?.length && Boolean(this.file), (row) => row.child(this.button("reload-log", "Reload", (_e, cx) => {
+            this.error = null;
+            this.agyRelocate = true;
+            this.start(this.file, machineOf(this.term), this.t?.kind ?? agentKind(this.terminal()), cx);
+            cx.notify();
+          }, t))))))
       .when(!this.dialog && this.outbox.failedItems.length > 0, el => el.child(this.failedSendsView(t)))
       .when(!this.dialog && totalQueued > 0 && !inlineQueue, el => el.child(this.outboxView(t)))
       .child(h_flex().w_full().justify_center().child(card));
@@ -5121,7 +5184,7 @@ export default class Chat extends View {
         .p(24).gap(12).items_center().justify_center().text_center()
         .child(h_flex().flex_none().gap(8).items_center().justify_center()
           .child(this.button("identify-tui", "Show TUI", (_e, cx) => this.showTerminal(cx), t, true).w_auto().px(16).py(9).text_size(14))
-          .child(this.button("identify-retry", "Check again", (_e, cx) => { this.sig = null; this.check(cx); cx.notify(); }, t).w_auto().px(16).py(9).text_size(14)))
+          .child(this.button("identify-retry", "Check again", (_e, cx) => { this.agyRelocate = true; this.sig = null; this.check(cx); cx.notify(); }, t).w_auto().px(16).py(9).text_size(14)))
         .child(v_flex().gap(4).items_center().text_center().text_size(12).text_color(t.muted)
           .child("We couldn’t identify this conversation automatically.")
           .child("Run /status in TUI, leave the result visible, then return and check again."))

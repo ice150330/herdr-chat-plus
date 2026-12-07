@@ -128,10 +128,10 @@ for seg_idx, (path, start, end) in enumerate(seg_list):
 print(json.dumps({"lines": b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines(),
                   "offset": offset,
                   "truncated": truncated,
-                  "nextSkip": skip_tail + total_consumed}))
+                  "nextSkip": skip_tail + total_consumed}, ensure_ascii=False))
 `;
 
-const HISTORY_WINDOW = 3 * 1024 * 1024;
+const HISTORY_WINDOW = 2 * 1024 * 1024;
 
 export async function inheritedHistory(file, on, bytes = 4 * 1024 * 1024) {
   const batches = [];
@@ -139,7 +139,7 @@ export async function inheritedHistory(file, on, bytes = 4 * 1024 * 1024) {
   while (remaining > 0) {
     const step = Math.min(remaining, HISTORY_WINDOW);
     const args = skip > 0 ? ["-c", HISTORY_PY, file, String(step), String(skip)] : ["-c", HISTORY_PY, file, String(step)];
-    const result = await exec("python3", args, { on });
+    const result = await exec("python3", args, { on, timeout: 60000 });
     if (result.code !== 0) throw new Error(result.stderr.trim() || "Could not read inherited conversation");
     const page = JSON.parse(result.stdout);
     if (skip === 0) leafOffset = page.offset;

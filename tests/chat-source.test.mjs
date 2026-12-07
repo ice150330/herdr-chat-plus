@@ -175,3 +175,24 @@ test("Tail.readLocal reads only newly appended byte ranges via fs.open without c
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("TAIL_PY advances cleanly past oversized single JSONL records (>4 MiB) without stalling", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "chat-tail-huge-"));
+  const file = join(dir, "huge.jsonl");
+  try {
+    const line1 = JSON.stringify({ id: 1, text: "before" }) + "\n";
+    const hugeLine = JSON.stringify({ id: 2, type: "GENERIC", content: "A".repeat(4_600_000) }) + "\n";
+    const line3 = JSON.stringify({ id: 3, text: "after" }) + "\n";
+    writeFileSync(file, line1 + hugeLine + line3);
+
+    const Tail = createTailClass();
+    const tail = new Tail(file, null, 8 * 1024 * 1024);
+    const lines = await tail.read();
+    const ids = Array.from(lines, (l) => JSON.parse(l).id);
+    assert.ok(ids.includes(1));
+    assert.ok(ids.includes(3));
+    assert.equal(tail.offset, Buffer.byteLength(line1 + hugeLine + line3));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

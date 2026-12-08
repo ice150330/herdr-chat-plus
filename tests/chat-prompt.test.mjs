@@ -4,7 +4,7 @@ import {test} from 'node:test';
 const source=readFileSync(new URL('../mods/chat/prompt.js',import.meta.url),'utf8');
 const {menuAtBottom,parsePrompt,choose,toggleChoice,matchOptionIndex}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 const parseSource=readFileSync(new URL('../mods/chat/parse.js',import.meta.url),'utf8');
-const {Transcript,isSyncQuestionTool,parseAsyncQuestions}=await import('data:text/javascript;base64,'+Buffer.from(parseSource).toString('base64'));
+const {Transcript,isSyncQuestionTool,parseAsyncQuestions,parseAgyQuestionAnswers,mapCodexQuestionAnswers}=await import('data:text/javascript;base64,'+Buffer.from(parseSource).toString('base64'));
 const mainSource=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
 const screen=`Previous assistant response
 Worked for 10m
@@ -252,4 +252,162 @@ test('answerQuestionCard drives live TUI keys for interactive questions instead 
   ['sleep',35],
   ['keys','t1','enter'],
  ]);
+});
+
+test('parseAgyQuestionAnswers and mapCodexQuestionAnswers map per-question answers accurately',()=>{
+ const agyQs=[
+  {id:null,header:'',question:'信息架构（Tab 划分）倾向哪种收口方式？',options:[]},
+  {id:null,header:'',question:'从候选生成规则时，默认走哪种路径更顺手？',options:[]},
+ ];
+ const agyRes=parseAgyQuestionAnswers(
+  'Q1: 信息架构\nA1: (Recommended) 3 个 Tab\nQ2: 生成路径\nA2: (Recommended) 主按钮「生成草案」',
+  agyQs,
+ );
+ assert.deepEqual(agyRes.answers,['(Recommended) 3 个 Tab','(Recommended) 主按钮「生成草案」']);
+ assert.equal(agyRes.summary,'(Recommended) 3 个 Tab, (Recommended) 主按钮「生成草案」');
+
+ const codexQs=[
+  {id:'q_env',header:'Env',question:'Target environment?',options:[]},
+  {id:'q_mode',header:'Mode',question:'Deploy mode?',options:[]},
+ ];
+ // Out-of-order keys in Codex function_call_output must still map to the matching question index.
+ const codexRes=mapCodexQuestionAnswers({
+  q_mode:{answers:['canary']},
+  q_env:{answers:['production']},
+ },codexQs);
+ assert.deepEqual(codexRes.answers,['production','canary']);
+ assert.equal(codexRes.summary,'production, canary');
+
+ // End-to-end Agy Transcript: optimistic click answer is overwritten by authoritative GENERIC output.
+ const t=new Transcript('agy');
+ t.feed(JSON.stringify({
+  step_index:1,type:'PLANNER_RESPONSE',status:'DONE',
+  tool_calls:[{id:'ask-m1',name:'ask_question',args:{questions:JSON.stringify([
+   {question:'First Q?',options:['Opt A','Opt B']},
+   {question:'Second Q?',options:['Opt X','Opt Y']},
+  ])}}],
+ }));
+ t.answerQuestion('stale optimistic', 'ask-m1', ['stale optimistic'], false);
+ t.feed(JSON.stringify({
+  step_index:2,type:'GENERIC',status:'DONE',
+  content:'Created At: 2026-12-07T10:00:00Z\nCompleted At: 2026-12-07T10:00:10Z\nA1: Opt B\nA2: Opt Y',
+ }));
+ const qEntry=t.entries.find((e)=>e.kind==='question');
+ assert.equal(qEntry.answered,true);
+ assert.deepEqual(qEntry.answers,['Opt B','Opt Y']);
+ assert.equal(qEntry.answer,'Opt B, Opt Y');
+});
+
+test('answerQuestionCard refuses clicking Q2 while live TUI shows Q1 (even with identical option labels)',async()=>{
+ const {runInNewContext}=await import('node:vm');
+ const part=mainSource.slice(mainSource.indexOf('  hasOpenInteractiveQuestion('),mainSource.indexOf('\n  questionCard('));
+ const events=[];
+ const tasks=[];
+ const screenQ1=[
+  'Enable caching?',
+  '❯ 1. Yes',
+  '  2. No',
+  '↑/↓ navigate · Enter confirm',
+ ].join('\n');
+ const cx={
+  spawn(fn){tasks.push(()=>fn(cx));},
+  notify(){events.push(['notify']);},
+ };
+ const ChatProto=runInNewContext(`class X {\n${part}\n}\nX.prototype`,{
+  hc:async(args)=>{events.push(args);return {code:0,stdout:screenQ1};},
+  sleep:async(_cx,ms)=>{events.push(['sleep',ms]);},
+  parsePrompt,choose,toggleChoice,matchOptionIndex,
+  menuAtBottom:()=>'menu',
+  terminal:()=>({status:'working'}),
+ });
+ const entry={
+  kind:'question',id:'ask-2q',interactive:true,answered:false,closed:false,answer:null,answers:[],
+  questions:[
+   {question:'Enable caching?',options:[{label:'Yes'},{label:'No'}]},
+   {question:'Enable logging?',options:[{label:'Yes'},{label:'No'}]},
+  ],
+ };
+ const chat={
+  __proto__:ChatProto,
+  term:'t1',screen:null,screenSeq:0,idleAsk:null,promptBusy:false,error:null,
+  t:{pendingQuestion:entry,entries:[entry]},
+  terminal:()=>({status:'working'}),
+  syncAsking(){},
+ };
+ // User clicks Q2 ("Enable logging?") option 0 ("Yes") while TUI is still on Q1 ("Enable caching?").
+ chat.answerQuestionCard(entry,'Yes',cx,0,1);
+ await tasks.shift()();
+ assert.equal(events.some((e)=>e[0]==='keys'),false,'must never send keys to Q1 when clicking Q2');
+ assert.match(chat.error,/current question/i);
+});
+
+test('questionCard renders each per-question answer under its corresponding question',async()=>{
+ const {runInNewContext}=await import('node:vm');
+ const start=mainSource.indexOf('  questionCard(');
+ const end=mainSource.indexOf('\n  // A question on the agent');
+ const part=mainSource.slice(start,end);
+ const texts=[];
+ function el(){
+  const node={children:[]};
+  const proxy=new Proxy(node,{
+   get(target,prop){
+    if(prop in target) return target[prop];
+    return (...args)=>{
+     if(prop==='child'){
+      for(const a of args){
+       if(typeof a==='string') texts.push(a);
+       target.children.push(a);
+      }
+     }
+     return proxy;
+    };
+   },
+  });
+  return proxy;
+ }
+ const ChatProto=runInNewContext(`class X {\n${part}\n}\nX.prototype`,{
+  div:el,v_flex:el,h_flex:el,
+ });
+ const view={
+  __proto__:ChatProto,
+  markdown:(_id,body)=>{texts.push(body);return el();},
+  button:()=>el(),
+ };
+ view.questionCard({
+  key:'e1',answered:true,closed:false,answer:'Opt A, Opt Y',answers:['Opt A','Opt Y'],
+  questions:[
+   {header:'DB',question:'Pick database?',options:[{label:'Opt A'},{label:'Opt B'}]},
+   {header:'Cache',question:'Pick cache?',options:[{label:'Opt X'},{label:'Opt Y'}]},
+  ],
+ },{raised:'#111',border:'#222',blocked:'#f00',muted:'#888',foreground:'#fff',background:'#000',accent:'#0af'});
+ // Verify strict per-question order: Q1 -> Pick database? -> Opt A -> Q2 -> Pick cache? -> Opt Y
+ const iQ1=texts.indexOf('Pick database?');
+ const iA1=texts.indexOf('Opt A');
+ const iQ2=texts.indexOf('Pick cache?');
+ const iA2=texts.indexOf('Opt Y');
+ assert.ok(iQ1>=0&&iA1>iQ1&&iQ2>iA1&&iA2>iQ2,`expected per-question pairing, got: ${JSON.stringify(texts)}`);
+});
+
+test('interactive questions settle automatically when Agy emits a subsequent PLANNER_RESPONSE or Codex completes task',()=>{
+ const agy=new Transcript('agy');
+ agy.feed(JSON.stringify({
+  step_index:1,type:'PLANNER_RESPONSE',status:'DONE',
+  tool_calls:[{id:'ask-tui-1',name:'ask_question',args:{questions:JSON.stringify([{question:'Proceed?',options:['Yes','No']}])}}],
+ }));
+ assert.equal(agy.hasOpenQuestion(),true);
+ // User answered/dismissed in TUI and Agy proceeded directly to next PLANNER_RESPONSE.
+ agy.feed(JSON.stringify({
+  step_index:2,type:'PLANNER_RESPONSE',status:'DONE',
+  content:'All done!',
+ }));
+ assert.equal(agy.hasOpenQuestion(),false);
+
+ const codex=new Transcript('codex');
+ codex.feed(JSON.stringify({
+  type:'response_item',
+  payload:{type:'function_call',name:'request_user_input',call_id:'sync-1',arguments:JSON.stringify({questions:[{id:'q1',question:'Env?',options:[{label:'prod'}]}]})},
+ }));
+ assert.equal(codex.hasOpenQuestion(),true);
+ codex.feed(JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'t9'}}));
+ assert.equal(codex.hasOpenQuestion(),false);
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -194,5 +194,68 @@ test("TAIL_PY advances cleanly past oversized single JSONL records (>4 MiB) with
     assert.equal(tail.offset, Buffer.byteLength(line1 + hugeLine + line3));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AGY locate prioritizes presence.lock > conversations.db > brain and never hijacks newer sibling brain dirs", { skip: process.platform === "win32" }, () => {
+  const homeDir = mkdtempSync(join(tmpdir(), "chat-agy-home-"));
+  try {
+    const idOwn = "a5bd7370-5a4a-4b0c-ad6a-101378fcd5d1";
+    const idSibling = "c90bd1fd-4b69-402a-a331-ff50116952ee";
+    const idBrandNew = "11111111-2222-3333-4444-555555555555";
+    const makeLog = (id, mtimeSec) => {
+      const logDir = join(homeDir, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      const logFile = join(logDir, "transcript_full.jsonl");
+      writeFileSync(logFile, JSON.stringify({ type: "USER_INPUT", content: "hi" }) + "\n");
+      utimesSync(logFile, mtimeSec, mtimeSec);
+      return logFile;
+    };
+    const ownLog = makeLog(idOwn, 1700000000);
+    const siblingLog = makeLog(idSibling, 1700000500); // much newer mtime!
+
+    const agyMatch = /const AGY = `([\s\S]*?)`;/.exec(source);
+    assert.ok(agyMatch);
+    const agyScript = agyMatch[1].replace(/\\\\/g, "\\");
+    // Extract pick_best + pick_from_fds to unit-test the exact shell tier resolution.
+    const helperEnd = agyScript.indexOf("\nkids=");
+    const helpers = agyScript.slice(0, helperEnd);
+
+    // Case 1: Process holds presence/<idOwn>.lock AND watches brain/<idSibling> (newer mtime) -> MUST pick ownLog!
+    const fds1 = [
+      `${homeDir}/.gemini/antigravity-cli/presence/${idOwn}.lock`,
+      `${homeDir}/.gemini/antigravity-cli/brain/${idOwn}`,
+      `${homeDir}/.gemini/antigravity-cli/brain/${idSibling}`,
+    ].join("\n");
+    const out1 = execFileSync("sh", ["-c", `${helpers}\npick_from_fds "$1"`, "sh", fds1], {
+      env: { ...process.env, HOME: homeDir },
+      encoding: "utf8",
+    }).trim();
+    assert.equal(out1, ownLog);
+
+    // Case 2: No presence.lock, holds conversations/<idSibling>.db AND watches brain/<idOwn> -> MUST pick siblingLog!
+    const fds2 = [
+      `${homeDir}/.gemini/antigravity-cli/conversations/${idSibling}.db`,
+      `${homeDir}/.gemini/antigravity-cli/brain/${idOwn}`,
+      `${homeDir}/.gemini/antigravity-cli/brain/${idSibling}`,
+    ].join("\n");
+    const out2 = execFileSync("sh", ["-c", `${helpers}\npick_from_fds "$1"`, "sh", fds2], {
+      env: { ...process.env, HOME: homeDir },
+      encoding: "utf8",
+    }).trim();
+    assert.equal(out2, siblingLog);
+
+    // Case 3: Brand-new presence/<idBrandNew>.lock with NO log yet + sibling brain/<idSibling> -> MUST return empty, NOT hijack sibling!
+    const fds3 = [
+      `${homeDir}/.gemini/antigravity-cli/presence/${idBrandNew}.lock`,
+      `${homeDir}/.gemini/antigravity-cli/brain/${idSibling}`,
+    ].join("\n");
+    const out3 = execFileSync("sh", ["-c", `${helpers}\npick_from_fds "$1"`, "sh", fds3], {
+      env: { ...process.env, HOME: homeDir },
+      encoding: "utf8",
+    }).trim();
+    assert.equal(out3, "");
+  } finally {
+    rmSync(homeDir, { recursive: true, force: true });
   }
 });

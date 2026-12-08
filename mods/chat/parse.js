@@ -267,6 +267,131 @@ export function parseAsyncQuestions(name, input) {
   return null;
 }
 
+function normQuestionMatch(s) {
+  return String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+export function parseAgyQuestionAnswers(text, questions = []) {
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+  const byIdx = new Map();
+  let currentIdx = -1;
+  let maxIdx = -1;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^Q\d+:\s*/i.test(line)) {
+      currentIdx = -1;
+      continue;
+    }
+    const m = /^A(\d+):\s*(.*)$/i.exec(line);
+    if (m) {
+      const idx = Number(m[1]) - 1;
+      if (idx >= 0) {
+        currentIdx = idx;
+        if (idx > maxIdx) maxIdx = idx;
+        byIdx.set(idx, m[2].trim() ? [m[2].trim()] : []);
+      }
+      continue;
+    }
+    if (currentIdx >= 0) {
+      const bucket = byIdx.get(currentIdx);
+      if (bucket) bucket.push(line);
+    }
+  }
+  if (byIdx.size > 0) {
+    const len = Math.max(questions?.length ?? 0, maxIdx + 1);
+    const answers = Array.from({ length: len }, (_, i) => {
+      const parts = byIdx.get(i);
+      const val = parts ? parts.filter(Boolean).join("\n").trim() : "";
+      return val || null;
+    });
+    const summary = answers.filter(Boolean).join(", ");
+    return { answers, summary };
+  }
+  const cleanLines = lines.map((l) => l.trim()).filter((l) => l && !/^Q\d+:\s*/i.test(l));
+  if (!cleanLines.length) return { answers: [], summary: "" };
+  if (questions?.length > 1) {
+    const answers = new Array(questions.length).fill(null);
+    let matched = 0;
+    for (const line of cleanLines) {
+      const pair = /^[-*•]?\s*([^:：]+)[:：]\s*(.+)$/.exec(line);
+      if (!pair) continue;
+      const key = normQuestionMatch(pair[1]);
+      const val = pair[2].trim();
+      const qi = questions.findIndex((q, idx) => !answers[idx] && (
+        normQuestionMatch(q.header) === key ||
+        normQuestionMatch(q.question) === key ||
+        normQuestionMatch(q.title) === key ||
+        key === `q${idx + 1}` || key === `a${idx + 1}`
+      ));
+      if (qi >= 0 && val) {
+        answers[qi] = val;
+        matched++;
+      }
+    }
+    if (matched > 0) {
+      return { answers, summary: answers.filter(Boolean).join(", ") };
+    }
+    if (cleanLines.length === questions.length) {
+      return { answers: cleanLines, summary: cleanLines.join(", ") };
+    }
+    return { answers: [], summary: cleanLines.join(", ") };
+  }
+  const single = cleanLines.join("\n");
+  return { answers: [single], summary: single };
+}
+
+export function mapCodexQuestionAnswers(outAnswers, questions = []) {
+  if (!outAnswers || typeof outAnswers !== "object") return { answers: [], summary: "" };
+  const extract = (v) => {
+    const arr = Array.isArray(v?.answers) ? v.answers : (Array.isArray(v) ? v : (typeof v === "string" ? [v] : []));
+    return arr.map((s) => String(s).trim()).filter(Boolean).join(", ");
+  };
+  const entries = Object.entries(outAnswers);
+  if (!entries.length) return { answers: [], summary: "" };
+  if (!questions?.length) {
+    const vals = entries.map(([, v]) => extract(v)).filter(Boolean);
+    return { answers: vals, summary: vals.join(", ") };
+  }
+  const answers = new Array(questions.length).fill(null);
+  const used = new Set();
+  for (let qi = 0; qi < questions.length; qi++) {
+    const q = questions[qi];
+    let hit = null;
+    if (q?.id && Object.prototype.hasOwnProperty.call(outAnswers, q.id) && !used.has(q.id)) {
+      hit = q.id;
+    } else {
+      const candidates = new Set([
+        normQuestionMatch(q?.id),
+        normQuestionMatch(q?.question),
+        normQuestionMatch(q?.header),
+        normQuestionMatch(q?.title),
+        `q${qi + 1}`,
+        `a${qi + 1}`,
+        String(qi + 1),
+      ].filter(Boolean));
+      for (const [k] of entries) {
+        if (!used.has(k) && candidates.has(normQuestionMatch(k))) {
+          hit = k;
+          break;
+        }
+      }
+    }
+    if (hit !== null) {
+      used.add(hit);
+      const val = extract(outAnswers[hit]);
+      if (val) answers[qi] = val;
+    }
+  }
+  const leftover = entries.filter(([k]) => !used.has(k)).map(([, v]) => extract(v)).filter(Boolean);
+  let li = 0;
+  for (let qi = 0; qi < answers.length && li < leftover.length; qi++) {
+    if (!answers[qi]) answers[qi] = leftover[li++];
+  }
+  const summary = answers.filter(Boolean).join(", ");
+  return { answers, summary };
+}
+
 export class Transcript {
   constructor(kind) {
     this.kind = kind;
@@ -322,14 +447,14 @@ export class Transcript {
     const text = questions
       .map((q) => [q.header, q.question || q.title, ...(q.options ?? []).map((o) => o.label)].filter(Boolean).join(" "))
       .join("\n");
-    const rec = { kind: "question", id: id ?? null, questions, text, answered: false, closed: false, answer: null };
+    const rec = { kind: "question", id: id ?? null, questions, text, answered: false, closed: false, answer: null, answers: [] };
     if (interactive) rec.interactive = true;
     const entry = this.push(rec);
     this.pendingQuestion = entry;
     return entry;
   }
 
-  answerQuestion(answer = null, callId = null) {
+  answerQuestion(answer = null, callId = null, perQuestion = null, authoritative = false) {
     let target = callId ? this.entries.find((e) => e.kind === "question" && e.id === callId) : this.pendingQuestion;
     if (!target && !callId) {
       for (let i = this.entries.length - 1; i >= 0; i--) {
@@ -340,7 +465,11 @@ export class Transcript {
     if (!callId || this.pendingQuestion === target) this.pendingQuestion = null;
     if (!target || target.closed) return null;
     target.answered = true;
-    if (answer && !target.answer) target.answer = String(answer);
+    if (Array.isArray(perQuestion) && perQuestion.length && (authoritative || !target.answers?.some(Boolean))) {
+      target.answers = perQuestion.map((a) => (a ? String(a) : null));
+    }
+    if (answer && (authoritative || !target.answer)) target.answer = String(answer);
+    this.revision++;
     return target;
   }
 
@@ -593,6 +722,9 @@ export class Transcript {
       return;
     }
     if (d.type === "PLANNER_RESPONSE") {
+      if (this.pendingQuestion?.interactive) {
+        this.answerQuestion(null, this.pendingQuestion.id);
+      }
       if (d.model) {
         const parsed = parseAgyModel(d.model);
         if (parsed.model) this.model = parsed.model;
@@ -651,16 +783,25 @@ export class Transcript {
       return;
     }
     if (d.type === "GENERIC") {
-      const pending = this.pendingAgyTools.shift();
       const cleaned = cleanAgyToolOutput(d.content, d.error);
       const isErr = d.status === "ERROR" || d.status === "INVALID" || Boolean(d.error);
+      const looksLikeAnswer = /^A\d+:/m.test(cleaned.text);
+      const looksLikeToolOut = cleaned.exitCode != null || /^(?:Showing lines \d+|Applied \d+ edit|Command exited|OK$)/m.test(cleaned.text);
+      let pendingIdx = 0;
+      if (this.pendingAgyTools.length > 1) {
+        if (looksLikeAnswer && !this.pendingAgyTools[0]?.isQuestion) {
+          const qi = this.pendingAgyTools.findIndex((p) => p.isQuestion);
+          if (qi >= 0) pendingIdx = qi;
+        } else if (looksLikeToolOut && this.pendingAgyTools[0]?.isQuestion) {
+          const ti = this.pendingAgyTools.findIndex((p) => !p.isQuestion);
+          if (ti >= 0) pendingIdx = ti;
+        }
+      }
+      const pending = this.pendingAgyTools.splice(pendingIdx, 1)[0];
       if (pending?.isQuestion) {
-        const answer = cleaned.text
-          .split("\n")
-          .map((l) => l.replace(/^A\d+:\s*/, "").trim())
-          .filter(Boolean)
-          .join(", ");
-        this.answerQuestion(answer || null, pending.id);
+        const target = this.entries.find((e) => e.kind === "question" && e.id === pending.id);
+        const parsed = parseAgyQuestionAnswers(cleaned.text, target?.questions ?? []);
+        this.answerQuestion(parsed.summary || null, pending.id, parsed.answers, true);
         return;
       }
       if (pending?.id) {
@@ -743,6 +884,9 @@ export class Transcript {
       }
       if (texts.length || images.length) this.user(texts.join("\n"), images);
     } else if (d.type === "assistant") {
+      if (this.pendingQuestion?.interactive) {
+        this.answerQuestion(null, this.pendingQuestion.id);
+      }
       if (d.isApiErrorMessage) {
         this.agentError({ message: toText(d.message?.content), code: d.error }, d.timestamp, this.turnId ?? d.uuid);
         return;
@@ -842,6 +986,7 @@ export class Transcript {
       return;
     }
     if (d.type === "event_msg" && p.type === "task_complete") {
+      if (this.pendingQuestion?.interactive) this.pendingQuestion.closed = true;
       this.pendingQuestion = null;
       if (this.codexTurn) {
         this.codexTurn.stage = "completed";
@@ -853,6 +998,7 @@ export class Transcript {
       return this.completed(duration, d.timestamp, p.turn_id ?? p.root_turn_id ?? d.timestamp);
     }
     if (d.type === "event_msg" && p.type === "turn_aborted") {
+      if (this.pendingQuestion?.interactive) this.pendingQuestion.closed = true;
       this.pendingQuestion = null;
       if (this.codexTurn) {
         this.codexTurn.stage = "completed";
@@ -947,12 +1093,9 @@ export class Transcript {
         let out = p.output;
         if (typeof out === "string") { try { out = JSON.parse(out); } catch {} }
         if (out?.answers && typeof out.answers === "object") {
-          const reply = Object.values(out.answers)
-            .flatMap((v) => (Array.isArray(v?.answers) ? v.answers : (typeof v === "string" ? [v] : [])))
-            .map((s) => String(s).trim())
-            .filter(Boolean)
-            .join(", ");
-          this.answerQuestion(reply || null, p.call_id);
+          const target = this.entries.find((e) => e.kind === "question" && e.id === p.call_id);
+          const mapped = mapCodexQuestionAnswers(out.answers, target?.questions ?? []);
+          this.answerQuestion(mapped.summary || null, p.call_id, mapped.answers, true);
         }
         return;
       }

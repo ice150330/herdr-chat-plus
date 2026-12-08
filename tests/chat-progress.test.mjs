@@ -12,7 +12,7 @@ import {
   quotaSummary,
   extractSubagents,
 } from "../mods/chat/progress.js";
-import { foldThoughtProcess } from "../mods/chat/display.js";
+import { foldThoughtProcess, buildLiveFocus } from "../mods/chat/display.js";
 import { toolDetails } from "../mods/chat/activity.js";
 
 test("extractTasks supports Claude TodoWrite, Codex update_plan, Agy update_steps, and TaskCreate/TaskUpdate", () => {
@@ -440,4 +440,127 @@ test("thoughtGroupView expands staged outputs by default while keeping individua
   elements.get("tg-think-toggle-th1").click({}, { notify() {} });
   view.thoughtGroupView(group, {}, false);
   assert.deepEqual(markdownCalls.map((m) => m.id), ["tg-think-th1", "tg-note-a1"]);
+
+  // Active turn (working=true) auto-expands top-level thought_group without needing `open`,
+  // allows manual collapse via `closedWhileWorking`, and auto-collapses once task finishes.
+  const activeRaw = [
+    { kind: "user", key: "u1", text: "Do task" },
+    { kind: "thinking", key: "th-act", text: "Planning..." },
+    { kind: "assistant", key: "a-mid", text: "Working on step 1" },
+  ];
+  const activeFolded = foldThoughtProcess(activeRaw, activeRaw, { working: true });
+  const activeGroup = activeFolded.find((e) => e.kind === "thought_group");
+  assert.equal(activeGroup?.active, true);
+
+  const doneFolded = foldThoughtProcess(activeRaw, activeRaw, { working: false });
+  const doneGroup = doneFolded.find((e) => e.kind === "thought_group");
+  assert.equal(doneGroup?.active, false);
+
+  view.open = new Set();
+  view.closedWhileWorking = undefined;
+  view.terminal = () => ({ status: "working" });
+  elements.clear();
+  markdownCalls.length = 0;
+  view.thoughtGroupView(activeGroup, {}, true);
+  assert.ok(elements.has("tg-think-toggle-th-act"), "active turn master thought_group must be expanded by default");
+
+  // Manual click while working collapses via closedWhileWorking.
+  elements.get(activeGroup.key).click({}, { notify() {} });
+  elements.clear();
+  view.thoughtGroupView(activeGroup, {}, true);
+  assert.ok(!elements.has("tg-think-toggle-th-act"), "manual collapse while working should stick");
+
+  // Once task completes (active=false, status=idle), top-level thought_group automatically collapses.
+  view.closedWhileWorking?.clear?.();
+  view.terminal = () => ({ status: "idle" });
+  elements.clear();
+  view.thoughtGroupView(doneGroup, {}, true);
+  assert.ok(!elements.has("tg-think-toggle-th-act"), "finished turn master thought_group must auto-collapse");
+
+  // Active turn hides changes card until task finishes, while prior turns keep their changes cards.
+  const multiTurnDisplay = [
+    { kind: "user", key: "u0", text: "Turn 1" },
+    { kind: "tools", key: "tl0", items: [{ name: "Edit" }] },
+    { kind: "assistant", key: "a0", text: "Done 1" },
+    { kind: "changes", key: "ch0", files: [{ path: "/repo/old.js" }] },
+    { kind: "user", key: "u1", text: "Turn 2" },
+    { kind: "thinking", key: "th1", text: "Editing..." },
+    { kind: "tools", key: "tl1", items: [{ name: "Edit" }] },
+    { kind: "changes", key: "ch1", files: [{ path: "/repo/new.js" }] },
+  ];
+  const whileWorking = foldThoughtProcess(multiTurnDisplay, multiTurnDisplay, { working: true });
+  assert.ok(whileWorking.some((e) => e.key === "ch0"), "prior completed turn keeps its changes card");
+  assert.ok(!whileWorking.some((e) => e.key === "ch1"), "active turn must hide changes card until task completes");
+  const afterDone = foldThoughtProcess(multiTurnDisplay, multiTurnDisplay, { working: false });
+  assert.ok(afterDone.some((e) => e.key === "ch1"), "finished turn shows its changes card");
+
+  // Shimmer pill attaches native GPUI sweeping light wave (left) and glowing pulse (opacity).
+  const loops = [];
+  function trackEl() {
+    const proxy = new Proxy({}, {
+      get(_t, prop) {
+        return (...args) => {
+          if (prop === "loop") loops.push(args[0]);
+          if (prop === "when" && args[0]) args[1](proxy);
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  }
+  const ShimmerChat = runInNewContext(source + "\nChat", {
+    View: class {},
+    appWindow: () => ({ platform: "macos" }),
+    div: trackEl,
+    v_flex: trackEl,
+    h_flex: trackEl,
+    svg: trackEl,
+    summaryLine: (text) => String(text ?? ""),
+  });
+  const sv = Object.create(ShimmerChat.prototype);
+  sv.shimmerPill("Thinking · 3 tools", { working: "#e5c07b", foreground: "#ffffff" });
+  assert.ok(loops.includes("opacity"), "shimmerPill must animate breathing pulse via loop('opacity')");
+  assert.ok(!loops.includes("left"), "shimmerPill should keep clean breathing pulse without horizontal light sweep");
+
+  // buildLiveFocus deduplicates already-logged completed tools and promotes latest concrete live line.
+  const focus = buildLiveFocus(
+    {
+      title: "Thinking…",
+      out: [
+        "Read(/repo/src/a.kt)",
+        "Edit(/repo/src/b.kt)",
+        "Bash(gradle test)",
+        "1/3 steps · Running command... 11s",
+      ],
+      time: null,
+    },
+    [
+      {
+        kind: "tools",
+        items: [
+          { name: "read_file", summary: "/repo/src/a.kt", result: "ok" },
+          { name: "edit_file", summary: "/repo/src/b.kt", result: "ok" },
+          { name: "run_command", summary: "gradle test", result: null },
+        ],
+      },
+    ],
+  );
+  assert.equal(focus.title, "1/3 steps · Running command... 11s");
+  assert.deepEqual(focus.lines, ["Bash(gradle test)"]);
+
+  // thoughtGroupView inlines live-focus-step inside the active timeline when `this.running` is present,
+  // and highlights the newest logged step (`focus-...`) when `this.running` is absent.
+  view.open = new Set();
+  view.closedWhileWorking = undefined;
+  view.terminal = () => ({ status: "working" });
+  view.running = { title: "Running command...", out: ["npm test"], time: "4s" };
+  elements.clear();
+  view.thoughtGroupView(activeGroup, {}, true);
+  assert.ok(elements.has("live-focus-step"), "active thought_group must inline live-focus-step inside timeline");
+
+  view.running = null;
+  elements.clear();
+  view.thoughtGroupView(activeGroup, {}, true);
+  assert.ok(!elements.has("live-focus-step"));
+  assert.ok(elements.has("focus-th-act") || elements.has("focus-a-mid"), "newest logged step should get subtle focus highlight while working");
 });

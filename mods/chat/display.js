@@ -93,6 +93,7 @@ function splitTurns(entries = []) {
 // the expanded drawer (never lumping all thoughts together before all tools).
 export function foldThoughtProcess(displayEntries = [], rawEntries = null, opts = {}) {
   const working = Boolean(opts?.working);
+  const hideActiveChanges = Boolean(opts?.hideActiveChanges ?? working);
   const displayTurns = splitTurns(displayEntries);
   const rawTurns = rawEntries ? splitTurns(rawEntries) : displayTurns;
   const aligned = rawTurns.length === displayTurns.length;
@@ -108,7 +109,7 @@ export function foldThoughtProcess(displayEntries = [], rawEntries = null, opts 
 
     const hasProcess = rawItems.some((e) => e?.kind === "thinking" || e?.kind === "tools");
     if (!hasProcess) {
-      out.push(...displayItems);
+      out.push(...(isLastTurn && hideActiveChanges ? displayItems.filter((e) => e?.kind !== "changes") : displayItems));
       continue;
     }
 
@@ -170,6 +171,7 @@ export function foldThoughtProcess(displayEntries = [], rawEntries = null, opts 
       if (!e) return false;
       if (e.kind === "thinking" || e.kind === "tools") return false;
       if (e.kind === "assistant" && foldedKeys.has(e.key)) return false;
+      if (isLastTurn && hideActiveChanges && e.kind === "changes") return false;
       return true;
     });
 
@@ -190,8 +192,89 @@ export function foldThoughtProcess(displayEntries = [], rawEntries = null, opts 
       toolCount,
       noteCount,
       hasReply: Boolean(finalAssistantKey),
+      active: Boolean(isLastTurn && working),
     });
     out.push(...preserved);
   }
   return out;
+}
+
+const GENERIC_LIVE_TITLES = /^(?:thinking|working|running(?:\s+command)?|processing|loading)(?:\.{1,3}|\u2026)?$/i;
+
+function normLiveToken(s) {
+  return String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+// Extract the newest focus headline and non-duplicate live output lines from a
+// TUI `running` snapshot relative to already-logged `thought_group.steps`.
+export function buildLiveFocus(running, loggedSteps = []) {
+  if (!running || typeof running !== "object") return null;
+  const rawTitle = String(running.title ?? "").trim();
+  const rawOut = Array.isArray(running.out)
+    ? running.out.map((l) => String(l ?? "").trimEnd()).filter((l) => l.trim())
+    : [];
+
+  // Collect signatures of already-logged completed tools/thoughts so historical
+  // TUI action bullets (e.g. Read(...), Edit(...)) aren't repeated below them.
+  const loggedNorms = [];
+  let hasLoggedTools = false;
+  for (const step of loggedSteps ?? []) {
+    if (!step) continue;
+    if (step.kind === "tools" && Array.isArray(step.items)) {
+      for (const item of step.items) {
+        hasLoggedTools = true;
+        if (item.result === null) continue; // still running — allow live updates for it
+        const name = normLiveToken(item.name);
+        const sum = normLiveToken(item.summary);
+        if (sum) loggedNorms.push(sum);
+        if (name && sum) loggedNorms.push(`${name}(${sum})`);
+        const base = sum.split(/[\\/]/).pop();
+        if (base && base.length >= 4) loggedNorms.push(base);
+      }
+    } else if (step.kind === "thinking" && step.text) {
+      const first = normLiveToken(summaryLine(step.text));
+      if (first.length >= 12) loggedNorms.push(first.slice(0, 48));
+    }
+  }
+
+  const isDuplicateAction = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return true;
+    const low = normLiveToken(trimmed);
+    // Past-tense TUI summary bullets (e.g. "Explored 3 files", "Thought for 8s")
+    if (hasLoggedTools && /^(?:explored|read|edited|wrote|ran|searched|listed|updated|called|thought for \d)/i.test(trimmed)) {
+      return true;
+    }
+    // Completed tool call echo like "Read(/path/to/foo.kt)" or "Edit(/path/to/bar.kt)"
+    const callMatch = /^([a-z_]+)\((.+)\)$/i.exec(trimmed);
+    if (callMatch) {
+      const arg = normLiveToken(callMatch[2]);
+      const base = arg.split(/[\\/]/).pop();
+      if (loggedNorms.some((sig) => sig === arg || (base && base.length >= 4 && sig.includes(base)) || arg.includes(sig))) {
+        return true;
+      }
+    }
+    return loggedNorms.some((sig) => sig.length >= 12 && (low.includes(sig) || sig.includes(low)));
+  };
+
+  const filteredOut = rawOut.filter((line) => !isDuplicateAction(line));
+  let title = rawTitle || "Working…";
+  let lines = filteredOut;
+
+  // If the title is generic ("Thinking…") and we have concrete live action lines,
+  // promote the latest line to the focus headline so the user immediately sees
+  // what is happening right now.
+  if (GENERIC_LIVE_TITLES.test(title) && lines.length > 0) {
+    const latest = lines[lines.length - 1].trim();
+    if (latest) {
+      title = latest;
+      lines = lines.slice(0, -1);
+    }
+  }
+
+  return {
+    title,
+    lines: lines.slice(-4),
+    time: running.time ? String(running.time).trim() : null,
+  };
 }

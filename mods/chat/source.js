@@ -67,36 +67,65 @@ done | sort -u | { files=$(cat); [ "$(printf '%s\\n' "$files" | grep -c .)" = 1 
 
 // Antigravity (agy) writes ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl.
 // Root user conversations always begin at step 0 with USER_INPUT; subagents begin with SYSTEM_MESSAGE.
+// IMPORTANT: An agy process often watches multiple sibling `brain/<id>` folders in the same workspace,
+// whereas `presence/<id>.lock` (and `conversations/<id>.db`) belong specifically to the session this
+// process owns. Resolve strictly by tier (CLI flag > own presence lock > own conversation DB > own brain > child FDs)
+// so two concurrent agy sessions in the same workspace never hijack each other's transcript.
 const AGY = `
+pick_best() {
+  best=""
+  for id in $1; do
+    d="$HOME/.gemini/antigravity-cli/brain/$id/.system_generated/logs"
+    log=""
+    if [ -f "$d/transcript_full.jsonl" ]; then log="$d/transcript_full.jsonl"
+    elif [ -f "$d/transcript.jsonl" ]; then log="$d/transcript.jsonl"
+    fi
+    [ -n "$log" ] || continue
+    head -n 1 "$log" 2>/dev/null | grep -q '"USER_INPUT"' || continue
+    if [ -z "$best" ] || [ "$log" -nt "$best" ]; then best="$log"; fi
+  done
+  [ -n "$best" ] && printf '%s\\n' "$best"
+}
+pick_from_fds() {
+  fds="$1"
+  for bucket in presence conversations brain; do
+    ids=$(printf '%s\\n' "$fds" | grep -Eo "/antigravity-cli/$bucket/[0-9a-fA-F-]{36}" | grep -Eo '[0-9a-fA-F-]{36}$' | sort -u)
+    [ -n "$ids" ] || continue
+    hit=$(pick_best "$ids")
+    [ -n "$hit" ] && printf '%s\\n' "$hit"
+    return 0
+  done
+  return 1
+}
 kids=$(pgrep -P "$1" 2>/dev/null | tr '\\n' ' ')
 grand=$(for k in $kids; do pgrep -P "$k" 2>/dev/null; done | tr '\\n' ' ')
 pids="$1 $kids $grand"
 ids=$(ps -o args= -p "$1" 2>/dev/null | grep -Eo -- '--conversation[= ][0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}')
-if [ -z "$ids" ]; then
-  ids=$(ps -o args= -p $pids 2>/dev/null | grep -Eo -- '--conversation[= ][0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}')
+if [ -n "$ids" ]; then
+  hit=$(pick_best "$ids")
+  [ -n "$hit" ] && printf '%s\\n' "$hit" && exit 0
 fi
-if [ -z "$ids" ]; then
-  # Prefer the CLI process's own open presence/conversation handles before
-  # scanning child/grandchild daemons that may be shared across sessions.
-  ids=$({ lsof -nP -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p'; ls -l "/proc/$1/fd" 2>/dev/null | sed 's/.* -> //'; } | grep -Eo '/antigravity-cli/(presence|conversations|brain)/[0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}$' | sort -u)
+ids=$(ps -o args= -p $pids 2>/dev/null | grep -Eo -- '--conversation[= ][0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}')
+if [ -n "$ids" ]; then
+  hit=$(pick_best "$ids")
+  [ -n "$hit" ] && printf '%s\\n' "$hit" && exit 0
 fi
-if [ -z "$ids" ]; then
-  ids=$(for p in $kids $grand; do
-    { lsof -nP -p "$p" -Fn 2>/dev/null | sed -n 's/^n//p'; ls -l "/proc/$p/fd" 2>/dev/null | sed 's/.* -> //'; }
-  done | grep -Eo '/antigravity-cli/(presence|conversations|brain)/[0-9a-fA-F-]{36}' | grep -Eo '[0-9a-fA-F-]{36}$' | sort -u)
-fi
-best=""
-for id in $ids; do
-  d="$HOME/.gemini/antigravity-cli/brain/$id/.system_generated/logs"
-  log=""
-  if [ -f "$d/transcript_full.jsonl" ]; then log="$d/transcript_full.jsonl"
-  elif [ -f "$d/transcript.jsonl" ]; then log="$d/transcript.jsonl"
+fds_self=$({ lsof -nP -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p'; ls -l "/proc/$1/fd" 2>/dev/null | sed 's/.* -> //'; })
+if [ -n "$fds_self" ]; then
+  if hit=$(pick_from_fds "$fds_self"); then
+    [ -n "$hit" ] && printf '%s\\n' "$hit"
+    exit 0
   fi
-  [ -n "$log" ] || continue
-  head -n 1 "$log" 2>/dev/null | grep -q '"USER_INPUT"' || continue
-  if [ -z "$best" ] || [ "$log" -nt "$best" ]; then best="$log"; fi
-done
-[ -n "$best" ] && printf '%s\\n' "$best"`;
+fi
+fds_kids=$(for p in $kids $grand; do
+  { lsof -nP -p "$p" -Fn 2>/dev/null | sed -n 's/^n//p'; ls -l "/proc/$p/fd" 2>/dev/null | sed 's/.* -> //'; }
+done)
+if [ -n "$fds_kids" ]; then
+  if hit=$(pick_from_fds "$fds_kids"); then
+    [ -n "$hit" ] && printf '%s\\n' "$hit"
+    exit 0
+  fi
+fi`;
 
 // Windows 原生会话日志定位器：使用 Toolhelp32 枚举进程树 + Restart Manager 检测文件锁句柄，无需 lsof/pgrep。
 const LOCATE_WIN_PY = `
@@ -224,15 +253,42 @@ if kind == "agy":
         cid = m.group(1)
         if cid not in ids:
             ids.append(cid)
-    # 2. 通过 Restart Manager 匹配当前进程树持有的 presence/*.lock 文件
+    # 2. 通过 Restart Manager 匹配当前进程（优先根进程，再进程树）持有的 presence/*.lock 文件
     if not ids:
         pres_dir = home / ".gemini" / "antigravity-cli" / "presence"
         if pres_dir.is_dir():
+            own_ids, tree_ids = [], []
             for lock in sorted(pres_dir.glob("*.lock"), key=lambda p: p.stat().st_mtime, reverse=True):
-                if holder_pids(str(lock)) & tree_set:
-                    m = re.fullmatch(r"([0-9a-fA-F-]{36})\\.lock", lock.name)
-                    if m and m.group(1) not in ids:
-                        ids.append(m.group(1))
+                holders = holder_pids(str(lock))
+                if not (holders & tree_set):
+                    continue
+                m = re.fullmatch(r"([0-9a-fA-F-]{36})\\.lock", lock.name)
+                if not m:
+                    continue
+                cid = m.group(1)
+                if root_pid in holders:
+                    if cid not in own_ids: own_ids.append(cid)
+                elif cid not in tree_ids:
+                    tree_ids.append(cid)
+            ids = own_ids or tree_ids
+    # 3. 兜底：若未持有 presence.lock，再匹配当前进程树持有的 conversations/*.db
+    if not ids:
+        conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+        if conv_dir.is_dir():
+            own_ids, tree_ids = [], []
+            for db in sorted(conv_dir.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True):
+                holders = holder_pids(str(db))
+                if not (holders & tree_set):
+                    continue
+                m = re.fullmatch(r"([0-9a-fA-F-]{36})\\.db", db.name)
+                if not m:
+                    continue
+                cid = m.group(1)
+                if root_pid in holders:
+                    if cid not in own_ids: own_ids.append(cid)
+                elif cid not in tree_ids:
+                    tree_ids.append(cid)
+            ids = own_ids or tree_ids
     best = None
     best_mtime = -1.0
     for cid in ids:

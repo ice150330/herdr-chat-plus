@@ -36,7 +36,7 @@ import { splitMarkdownTables } from "./table.js";
 import { sidebarVisible, hoverGeometry } from "./hover-diff.js";
 import { fileLink, previewKey, previewLayout } from "./preview.js";
 import { diffLines, diffGroups } from "./diff.js";
-import { compactSettings, toolSummary, summaryLine, commandPreview, foldThoughtProcess } from "./display.js";
+import { compactSettings, toolSummary, summaryLine, commandPreview, foldThoughtProcess, buildLiveFocus } from "./display.js";
 import { toolDetails, withChanges, changeOverview } from "./activity.js";
 import { ChatAttention } from "./attention.js";
 import { IdentifyFeedback, identifyKey } from "./identify.js";
@@ -55,6 +55,18 @@ const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", 
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic)$/i;
 const AGENTS = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
 const REPLY_PARTS_CACHE = new WeakMap();
+
+function withAlpha(color, alpha) {
+  if (typeof color !== "string") return color;
+  const clamped = Math.max(0, Math.min(1, Number(alpha) || 0));
+  const aa = Math.round(clamped * 255).toString(16).padStart(2, "0");
+  if (/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(color)) return `${color.slice(0, 7)}${aa}`;
+  if (/^#[0-9a-f]{3}$/i.test(color)) {
+    const [, r, g, b] = color;
+    return `#${r}${r}${g}${g}${b}${b}${aa}`;
+  }
+  return color;
+}
 
 function formatFileBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return null;
@@ -546,6 +558,10 @@ export default class Chat extends View {
         if (!this.chatVisible()) continue;
         if (c === "focus") this.input.focus();
         if (c === "search") this.openSearch(cx);
+        if (c === "refresh") {
+          const req = typeof shared === "function" ? shared("chat.refresh") : null;
+          this.forceRefresh(cx, req?.term === this.term && req.at ? req.at : Date.now());
+        }
         cx.notify();
       }
     });
@@ -848,91 +864,94 @@ export default class Chat extends View {
         hasPriorAssistant: (this.t?.entries ?? []).some((e) => e.kind === "assistant"),
       });
       let lastTailPokeAt = 0;
-      while (
-        this.streamLoop === loop &&
-        this.chatVisible() &&
-        (this.terminal()?.status === "working" || Date.now() < loop.graceUntil)
-      ) {
-        if (this.terminal()?.status === "working") loop.graceUntil = 0;
-        if (this.pending?.length > 0 && Date.now() - lastTailPokeAt >= 900) {
-          lastTailPokeAt = Date.now();
-          await this.readTailOnce(cx);
+      try {
+        while (
+          this.streamLoop === loop &&
+          this.chatVisible() &&
+          (this.terminal()?.status === "working" || Date.now() < loop.graceUntil)
+        ) {
+          if (this.terminal()?.status === "working") loop.graceUntil = 0;
+          if (Date.now() - lastTailPokeAt >= 900) {
+            lastTailPokeAt = Date.now();
+            await this.readTailOnce(cx);
+            if (this.streamLoop !== loop || !this.chatVisible()) break;
+          }
+          const r = await hc(["read", this.term, "--lines", "80"]).catch(() => null);
           if (this.streamLoop !== loop || !this.chatVisible()) break;
-        }
-        const r = await hc(["read", this.term, "--lines", "80"]).catch(() => null);
-        if (this.streamLoop !== loop || !this.chatVisible()) break;
-        const handoff = (this.codexHandoff ??= typeof CodexHandoff === "function" ? new CodexHandoff() : null);
-        const snap = r ? liveSnapshot(r.stdout, kind) : null;
-        if (!handoff) { await sleep(cx, 350); continue; }
-        let res = handoff.update(snap, handoffOpts());
-        this.tracer?.record("follow_frame", {
-          sig: `${res.reason}|${res.shouldDrainBeforeDrop}|${snap?.item?.kind ?? "none"}|${snap?.blockOrdinal ?? 0}|${snap?.workedAfterAt ?? false}|${snap?.statusAfterAt ?? false}|${turnState()?.stage ?? "none"}|${res.streamText?.length ?? 0}`,
-          reason: res.reason,
-          shouldDrain: res.shouldDrainBeforeDrop,
-          itemKind: snap?.item?.kind ?? null,
-          blockOrdinal: snap?.blockOrdinal ?? 0,
-          workedAfterAt: Boolean(snap?.workedAfterAt),
-          statusAfterAt: Boolean(snap?.statusAfterAt),
-          stage: turnState()?.stage ?? null,
-          streamLen: res.streamText?.length ?? 0,
-        });
-        if (res.shouldDrainBeforeDrop) {
-          this.tracer?.record("follow_drain", { phase: "mid_turn", stage: turnState()?.stage ?? null });
-          handoff.beginDrain();
-          await this.flushTail(cx);
-          if (snap?.workedAfterAt && !machineOf(this.term) && this.streamLoop === loop && this.chatVisible() && handoff.visibleStream(turnState())) {
-            await sleep(cx, 100);
-            if (this.streamLoop === loop && this.chatVisible()) await this.flushTail(cx);
-          }
-          if (this.streamLoop !== loop || !this.chatVisible()) {
-            handoff.endDrain();
-            break;
-          }
-          handoff.endDrain({ keepRun: true });
-          res = handoff.update(snap, handoffOpts());
-        }
-        const nextStream = handoff.visibleStream(turnState());
-        const nextRun = res.running;
-        let tuiQueuedChanged = false;
-        if (kind === "agy" && snap && !this.tuiQueueBusy) {
-          const nextQueued = snap.queued ?? [];
-          if (JSON.stringify(nextQueued) !== JSON.stringify(this.tuiQueued ?? [])) {
-            if (nextQueued.length > (this.tuiQueued?.length ?? 0) && this.outboxExpanded == null) {
-              this.outboxExpanded = true;
+          const handoff = (this.codexHandoff ??= typeof CodexHandoff === "function" ? new CodexHandoff() : null);
+          const snap = r ? liveSnapshot(r.stdout, kind) : null;
+          if (!handoff) { await sleep(cx, 350); continue; }
+          let res = handoff.update(snap, handoffOpts());
+          this.tracer?.record("follow_frame", {
+            sig: `${res.reason}|${res.shouldDrainBeforeDrop}|${snap?.item?.kind ?? "none"}|${snap?.blockOrdinal ?? 0}|${snap?.workedAfterAt ?? false}|${snap?.statusAfterAt ?? false}|${turnState()?.stage ?? "none"}|${res.streamText?.length ?? 0}`,
+            reason: res.reason,
+            shouldDrain: res.shouldDrainBeforeDrop,
+            itemKind: snap?.item?.kind ?? null,
+            blockOrdinal: snap?.blockOrdinal ?? 0,
+            workedAfterAt: Boolean(snap?.workedAfterAt),
+            statusAfterAt: Boolean(snap?.statusAfterAt),
+            stage: turnState()?.stage ?? null,
+            streamLen: res.streamText?.length ?? 0,
+          });
+          if (res.shouldDrainBeforeDrop) {
+            this.tracer?.record("follow_drain", { phase: "mid_turn", stage: turnState()?.stage ?? null });
+            handoff.beginDrain();
+            await this.flushTail(cx);
+            if (snap?.workedAfterAt && !machineOf(this.term) && this.streamLoop === loop && this.chatVisible() && handoff.visibleStream(turnState())) {
+              await sleep(cx, 100);
+              if (this.streamLoop === loop && this.chatVisible()) await this.flushTail(cx);
             }
-            this.tuiQueued = nextQueued;
-            tuiQueuedChanged = true;
+            if (this.streamLoop !== loop || !this.chatVisible()) {
+              handoff.endDrain();
+              break;
+            }
+            handoff.endDrain({ keepRun: true });
+            res = handoff.update(snap, handoffOpts());
+          }
+          const nextStream = handoff.visibleStream(turnState());
+          const nextRun = res.running;
+          let tuiQueuedChanged = false;
+          if (kind === "agy" && snap && !this.tuiQueueBusy) {
+            const nextQueued = snap.queued ?? [];
+            if (JSON.stringify(nextQueued) !== JSON.stringify(this.tuiQueued ?? [])) {
+              if (nextQueued.length > (this.tuiQueued?.length ?? 0) && this.outboxExpanded == null) {
+                this.outboxExpanded = true;
+              }
+              this.tuiQueued = nextQueued;
+              tuiQueuedChanged = true;
+            }
+          }
+          if (tuiQueuedChanged || nextStream !== this.stream || JSON.stringify(nextRun) !== JSON.stringify(this.running)) {
+            this.stream = nextStream;
+            this.running = nextRun;
+            cx.notify();
+          }
+          await sleep(cx, 500);
+        }
+        if (this.streamLoop === loop) {
+          loop.exiting = true;
+          const st = turnState();
+          const stillVisible = this.codexHandoff?.visibleStream(st);
+          const needsTailDrain =
+            Boolean(stillVisible) ||
+            Boolean(this.pending?.length) ||
+            st?.stage === "awaiting_text";
+          if (needsTailDrain) {
+            this.tracer?.record("follow_drain", { phase: "exit", stage: turnState()?.stage ?? null });
+            this.codexHandoff?.beginDrain();
+            await this.flushTail(cx);
+            if (!machineOf(this.term) && (this.pending?.length || turnState()?.stage === "awaiting_text")) {
+              await sleep(cx, 120);
+              if (this.streamLoop === loop) await this.flushTail(cx);
+            }
           }
         }
-        if (tuiQueuedChanged || nextStream !== this.stream || JSON.stringify(nextRun) !== JSON.stringify(this.running)) {
-          this.stream = nextStream;
-          this.running = nextRun;
-          cx.notify();
-        }
-        await sleep(cx, 500);
-      }
-      if (this.streamLoop === loop) {
-        loop.exiting = true;
-        const st = turnState();
-        const stillVisible = this.codexHandoff?.visibleStream(st);
-        const needsTailDrain =
-          Boolean(stillVisible) ||
-          Boolean(this.pending?.length) ||
-          st?.stage === "awaiting_text";
-        if (needsTailDrain) {
-          this.tracer?.record("follow_drain", { phase: "exit", stage: turnState()?.stage ?? null });
-          this.codexHandoff?.beginDrain();
-          await this.flushTail(cx);
-          if (!machineOf(this.term) && (this.pending?.length || turnState()?.stage === "awaiting_text")) {
-            await sleep(cx, 120);
-            if (this.streamLoop === loop) await this.flushTail(cx);
-          }
-        }
+      } finally {
         if (this.streamLoop === loop) {
           this.codexHandoff?.finishFollow();
           this.tracer?.record("follow_exit", {
             stage: turnState()?.stage ?? null,
-            hadStream: Boolean(stillVisible),
+            hadStream: Boolean(this.codexHandoff?.visibleStream(turnState())),
           });
           this.streamLoop = null;
           this.stream = null;
@@ -1137,22 +1156,39 @@ export default class Chat extends View {
       .child(canvas);
   }
 
-  // The command or tool running now, with its output so far, as the terminal
-  // shows it.
+  // Focus event node at the tip of the active chronological timeline.
+  liveFocusView(r, t, loggedSteps = []) {
+    const dark = typeof settings === "function" ? Boolean(settings().dark) : true;
+    const mono = typeof settings === "function" ? settings().font_family : null;
+    const accent = t.working ?? t.accent ?? "#e5c07b";
+    const focus = typeof buildLiveFocus === "function"
+      ? buildLiveFocus(r, loggedSteps)
+      : { title: String(r?.title ?? "Working…"), lines: (r?.out ?? []).filter((l) => l != null).slice(-4), time: r?.time ?? null };
+    if (!focus) return div();
+    return v_flex().id("live-focus-step").w_full().min_w(0).px(10).py(7).gap(5).rounded(8)
+      .bg(withAlpha(accent, dark ? 0.08 : 0.06))
+      .border_1().border_color(withAlpha(accent, dark ? 0.24 : 0.20))
+      .child(h_flex().w_full().min_w(0).gap(7).items_center()
+        .child(div().size(7).flex_none().rounded_full().bg(accent)
+          .loop("opacity", { from: 0.30, to: 1.0, period: 1200, easing: "ease-in-out" }))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground)
+          .when(Boolean(mono) && /^[A-Za-z_]+\(/.test(focus.title), (d) => d.font_family(mono))
+          .child(focus.title))
+        .when(Boolean(focus.time), (el) => el.child(div().flex_none().text_size(11).text_color(withAlpha(accent, 0.90)).child(focus.time))))
+      .when(focus.lines.length > 0, (el) => el.child(v_flex().w_full().min_w(0).pl(14).gap(2)
+        .text_size(11.5).text_color(t.muted).when(Boolean(mono), (d) => d.font_family(mono))
+        .children(focus.lines.map((l) => div().w_full().min_w(0).truncate().child(l || " ")))));
+  }
+
+  // Standalone live timeline before the turn's first JSONL entry arrives.
   runningView(t) {
     const r = this.running;
-    const mono = settings().font_family;
-    // Always bounded height so long output never shifts the page.
-    const LINES = 6, LH = 17;
-    const out = (r.out ?? []).filter((l) => l != null).slice(-LINES);
-    return v_flex().w_full().gap(6).px(12).py(9).rounded(10).border_1().border_color(t.border).bg(t.surface)
-      .child(h_flex().h(20).gap(8).items_center()
-        .child(div().flex_none().text_color(t.working).frames(SPINNER, 90))
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().when(Boolean(mono), (d) => d.font_family(mono)).child(r.title))
-        .when(Boolean(r.time), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(r.time))))
-      .when(out.length > 0, (el) => el.child(v_flex().h(Math.min(LINES, out.length) * LH + 12).px(10).py(6).rounded(6).bg(t.background).overflow_hidden().justify_end()
-        .text_size(11.5).text_color(t.muted).when(Boolean(mono), (d) => d.font_family(mono))
-        .children(out.map((l) => div().h(LH).flex_none().truncate().child(l || " ")))));
+    if (!r) return div();
+    const accent = t.working ?? t.accent ?? "#e5c07b";
+    return v_flex().id("live-running-timeline").w_full().min_w(0)
+      .child(this.shimmerPill("Thinking…", t, { compact: true }))
+      .child(v_flex().mt(6).pl(12).py(2).border_l(2).border_color(withAlpha(accent, 0.42))
+        .child(this.liveFocusView(r, t, [])));
   }
 
   // Whether the log already has this reply text (in this turn).
@@ -1985,7 +2021,7 @@ export default class Chat extends View {
     const bubble = (x, i) => v_flex().gap(8)
       .child(h_flex().w_full().justify_end().child(div().max_w(w - 70).px(12).py(8).rounded(14).bg(t.raised).text_size(12.5).child(x.q)))
       .child(x.pending
-        ? h_flex().gap(8).items_center().text_size(12).text_color(t.muted).child(div().text_color(t.working).frames(SPINNER, 90)).child("Thinking…")
+        ? this.shimmerPill("Thinking…", t, { textSize: 12, compact: true })
         : x.error ? div().text_size(12).text_color(t.blocked).child(x.error)
         : div().text_size(12.5).child(this.markdown(`side-${i}`, x.a)));
     const content = v_flex().id("side-content").absolute().left(0).right(0).bottom(-S.off).px(14).py(14).gap(18)
@@ -2154,6 +2190,15 @@ export default class Chat extends View {
     this.sig = null;
     this.file = null;
     this.agyRelocate = false;
+    this.locating = false;
+    this.locatingSince = 0;
+    this.lastLogGrowthAt = 0;
+    this.lastTailReadAt = 0;
+    this.workingSince = 0;
+    this.lastUserActivityAt = 0;
+    this.lastStallProbeAt = 0;
+    this.lastTermStatus = null;
+    this.closedWhileWorking?.clear?.();
     this.t = null;
     this.activeTail = null;
     this.codexHandoff?.reset();
@@ -2180,9 +2225,55 @@ export default class Chat extends View {
     return this.catalogs[key];
   }
 
+  // Manual hard-resync triggered from the header refresh button: cancels any
+  // stuck tail/stream/locate state and reloads cleanly from the live TUI/log.
+  forceRefresh(cx, at = Date.now()) {
+    if (this.dialog || !this.term) return;
+    if (this.lastRefreshAt && at <= this.lastRefreshAt) return;
+    this.lastRefreshAt = at;
+    this.error = null;
+    this.locating = false;
+    this.locatingSince = 0;
+    this.historyLoading = false;
+    this.promptBusy = false;
+    this.idleAsk = null;
+    this.screen = null;
+    this.screenSeq = (this.screenSeq ?? 0) + 1;
+    this.lastIdleProbeAt = 0;
+    this.lastHiddenProbeAt = 0;
+    this.lastStallProbeAt = 0;
+    this.lastTailReadAt = 0;
+    this.lastLogGrowthAt = 0;
+    this.pending = [];
+    this.streamLoop = null;
+    this.stream = null;
+    this.running = null;
+    this.liveAgyStatus = null;
+    this.tuiQueued = [];
+    this.tuiQueueBusy = false;
+    this.codexHandoff?.reset?.();
+    this.closedWhileWorking?.clear?.();
+    this.displaySource = null;
+    this.gen = (this.gen ?? 0) + 1;
+    this.activeTail = null;
+    this.file = null;
+    this.sig = null;
+    this.binding = null;
+    this.sessionResolved = false;
+    this.agyRelocate = true;
+    this.syncAsking?.();
+    this.check(cx);
+    cx.notify();
+  }
+
   // Follows the terminal: which agent runs there, which log it writes, and
   // what it shows while waiting for the person.
   check(cx) {
+    const refreshReq = typeof shared === "function" ? shared("chat.refresh") : null;
+    if (!this.dialog && refreshReq && refreshReq.term === this.term && refreshReq.at > (this.lastRefreshAt ?? 0)) {
+      this.forceRefresh(cx, refreshReq.at);
+      return;
+    }
     const term = this.terminal();
     const mine = this.myPane();
     if (mine && !this.presentation) {
@@ -2205,10 +2296,52 @@ export default class Chat extends View {
     if (!visible) {
       this.wasVisible = false;
       this.attention?.update(term, { visible: false }, () => {});
+      const hasStaleAsk = Boolean(this.idleAsk || this.screen || this.t?.hasOpenQuestion?.());
+      if (hasStaleAsk) {
+        if (!term || term.state !== "live") {
+          this.screenSeq++;
+          this.screen = null;
+          this.idleAsk = null;
+          this.syncAsking?.();
+        } else {
+          const now = Date.now();
+          if (this.file && this.activeTail?.ready && now - (this.lastTailReadAt ?? 0) >= 1500) {
+            this.readTailOnce(cx);
+          }
+          if (term.status !== "blocked" && !this.promptBusy && now - (this.lastHiddenProbeAt ?? 0) >= 1800) {
+            this.lastHiddenProbeAt = now;
+            const seq = ++this.screenSeq;
+            cx.spawn(async (cx) => {
+              const r = await hc(["read", this.term, "--lines", "40"]).catch(() => null);
+              if (seq !== this.screenSeq || !r) return;
+              const screen = (r.stdout ?? "").replace(/\s+$/, "");
+              const ask = menuAtBottom(screen);
+              const parsed = typeof parsePrompt === "function" ? parsePrompt(screen) : null;
+              const stillAsking = Boolean(ask || (this.hasOpenInteractiveQuestion?.() && parsed));
+              if (!stillAsking) {
+                if (this.error === ASK_FIRST) this.error = null;
+                this.idleAsk = null;
+                this.screen = null;
+                const st = this.terminal?.()?.status;
+                if (["idle", "done", "error"].includes(st) && this.hasOpenInteractiveQuestion?.()) {
+                  const openQ = this.t?.pendingQuestion?.interactive ? this.t.pendingQuestion : null;
+                  if (openQ) this.t.answerQuestion(null, openQ.id ?? null);
+                }
+                this.syncAsking?.();
+                cx.notify();
+              }
+            });
+          } else {
+            this.syncAsking?.();
+          }
+        }
+      }
       return;
     }
     if (!this.wasVisible) {
       this.wasVisible = true;
+      this.lastIdleProbeAt = 0;
+      if (this.file && this.activeTail?.ready) this.readTailOnce(cx);
       if (this.t?.entries?.length) this.cacheShown(cx);
     }
     this.attention ??= new ChatAttention();
@@ -2269,20 +2402,57 @@ export default class Chat extends View {
     this.loadCmds(term, kind, cx);
     this.loadUsageLimits(term, kind, cx);
     if (kind === "agy" && term?.state === "live" && visible) this.readMode(cx);
-    if (kind && term?.status === "working") {
+    const now = Date.now();
+    const termStatus = term?.status ?? null;
+    const prevStatus = this.lastTermStatus ?? null;
+    this.lastTermStatus = termStatus;
+    if (termStatus === "working") {
+      if (!this.workingSince) this.workingSince = now;
+    } else {
+      this.workingSince = 0;
+    }
+    if (this.locating && this.locatingSince && now - this.locatingSince > 20000) {
+      this.locating = false;
+      this.locatingSince = 0;
+    }
+    if (kind && termStatus === "working") {
       if (kind === "codex" || kind === "claude") this.ensureFollow(kind, cx, 0);
       else if (!this.streamLoop) this.follow(kind, cx);
     }
     const sig = term && kind ? `${kind}:${term.address}:${term.foreground?.pid}` : null;
     this.ticks++;
+    if (sig && this.file && !this.locating && !this.historyLoading) {
+      const tailDead = !this.activeTail || !this.activeTail.alive || this.activeTail.gen !== this.gen;
+      if (tailDead) {
+        this.start(this.file, machineOf(this.term), kind, cx);
+      } else if (this.activeTail.ready && visible) {
+        const justFinished = (prevStatus === "working" || prevStatus === "blocked") && termStatus !== "working" && termStatus !== "blocked";
+        const recentlyActive = termStatus === "working" || (this.lastUserActivityAt && now - this.lastUserActivityAt < 15000);
+        if (justFinished || (recentlyActive && now - (this.lastTailReadAt ?? 0) >= 1800)) {
+          this.readTailOnce(cx);
+        }
+      }
+    }
     const titleChanged = titleIdentity && !titleMatchesFile(titleIdentity, this.file);
+    const activeSince = Math.max(this.workingSince ?? 0, this.lastUserActivityAt ?? 0);
+    const recentlyActiveForRelocate = termStatus === "working" || (this.lastUserActivityAt && now - this.lastUserActivityAt < 15000);
+    const stalled = Boolean(this.file)
+      && Boolean(this.activeTail?.ready)
+      && Boolean(recentlyActiveForRelocate)
+      && activeSince > 0
+      && (this.lastLogGrowthAt ?? 0) < activeSince
+      && (now - activeSince) >= 5000
+      && (now - (this.lastStallProbeAt ?? 0)) >= 6000;
     const sessionLocked = Boolean(this.file)
       && (kind !== "codex" || this.sessionResolved)
       && sig === this.sig
       && !titleChanged
-      && !this.agyRelocate;
-    if (sig && !this.locating && !sessionLocked && (sig !== this.sig || titleChanged || this.agyRelocate || this.ticks % 3 === 0 || !this.file)) {
+      && !this.agyRelocate
+      && !stalled;
+    if (sig && !this.locating && !sessionLocked && (sig !== this.sig || titleChanged || this.agyRelocate || stalled || this.ticks % 3 === 0 || !this.file)) {
       this.locating = true;
+      this.locatingSince = now;
+      if (stalled) this.lastStallProbeAt = now;
       this.agyRelocate = false;
       const epoch = this.bindingEpoch;
       cx.spawn(async (cx) => {
@@ -2359,6 +2529,7 @@ export default class Chat extends View {
             this.codexHandoff?.reset();
           }
           if (file && file !== this.file) this.start(file, machineOf(this.term), kind, cx);
+          else if (file && file === this.file && this.activeTail?.ready) this.readTailOnce(cx);
           this.refreshUsageBinding(term, kind, file, waitingForLog ? capturedTitle : null, cx);
           this.missing = !file && !this.file;
         } catch (e) {
@@ -2375,7 +2546,7 @@ export default class Chat extends View {
         }
         finally {
           if (stillCurrent()) this.identifyFeedback.finish(this.sessionResolved);
-          this.locating = false; cx.notify();
+          this.locating = false; this.locatingSince = 0; cx.notify();
         }
       });
     }
@@ -2404,7 +2575,9 @@ export default class Chat extends View {
       // form) doesn't report "blocked": only the screen shows it.
       // Skip polling hidden background tabs and throttle steady-state idle probes.
       const now = Date.now();
+      const hasOpenInteractive = Boolean(this.hasOpenInteractiveQuestion?.());
       const steadyIdle = !this.idleAsk
+        && !hasOpenInteractive
         && this.lastIdleProbeStatus === term?.status
         && this.lastIdleProbeTurn === term?.turn
         && now - (this.lastIdleProbeAt ?? 0) < 10000;
@@ -2418,7 +2591,16 @@ export default class Chat extends View {
           if (seq !== this.screenSeq) return;
           const screen = r.stdout.replace(/\s+$/, "");
           const ask = menuAtBottom(screen);
-          if (!ask && !this.idleAsk) return;
+          const parsed = typeof parsePrompt === "function" ? parsePrompt(screen) : null;
+          let settledInteractive = false;
+          if (!ask && !parsed && this.hasOpenInteractiveQuestion?.()) {
+            const openQ = this.t?.pendingQuestion?.interactive ? this.t.pendingQuestion : null;
+            if (openQ) {
+              this.t.answerQuestion(null, openQ.id ?? null);
+              settledInteractive = true;
+            }
+          }
+          if (!ask && !this.idleAsk && !settledInteractive) return;
           if (!ask && this.error === ASK_FIRST) this.error = null;
           this.idleAsk = ask;
           this.screen = ask ? screen : null;
@@ -2444,7 +2626,7 @@ export default class Chat extends View {
         this.syncAsking?.();
         cx.notify();
       });
-    } else if (this.screen) {
+    } else if (this.screen || this.idleAsk) {
       this.screenSeq++;
       this.screen = null;
       this.idleAsk = null;
@@ -2478,10 +2660,12 @@ export default class Chat extends View {
     const run = async () => {
       if (state.gen !== this.gen || !state.ready) return 0;
       try {
+        this.lastTailReadAt = Date.now();
         const lines = await state.tail.read();
         if (state.gen !== this.gen) return 0;
         this.truncated = state.tail.truncated;
         if (lines.length) {
+          this.lastLogGrowthAt = Date.now();
           for (const l of lines) this.t.feed(l);
           this.grew = true;
           if (this.chatVisible()) this.cacheShown(cx);
@@ -2550,113 +2734,121 @@ export default class Chat extends View {
     this.error = null;
     let tail = new Tail(file, on, moreBytes ?? this.historyBytes);
     this.historyTail = tail;
-    const tailState = { gen, tail, kind, ready: false, chain: Promise.resolve() };
+    const tailState = { gen, tail, kind, ready: false, alive: true, chain: Promise.resolve() };
     this.activeTail = tailState;
     const sep = Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\"));
     const dir = sep > 0 ? file.slice(0, sep) : file;
     const waitForChange = folderPoll(watchFolder, cx.timer, dir);
     cx.spawn(async (cx) => {
       try {
-        const prevVisible = previous ? withChanges(compactSettings(previous.entries)).length : 0;
-        let targetBytes = moreBytes ?? this.historyBytes;
-        let lines, transcript;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          if (kind === "codex") {
-            const initial = await inheritedHistory(file, on, targetBytes);
-            if (gen !== this.gen) return;
-            tail.offset = initial.offset;
-            tail.truncated = initial.truncated;
-            lines = initial.lines;
-          } else {
-            if (attempt > 0) {
-              tail = new Tail(file, on, targetBytes);
-              this.historyTail = tail;
-              tailState.tail = tail;
-            }
-            lines = await tail.read();
-            if (gen !== this.gen) return;
-          }
-          transcript = previous ? new Transcript(kind) : this.t;
-          for (const line of lines) transcript.feed(line);
-          if (!previous || !tail.truncated) break;
-          if (withChanges(compactSettings(transcript.entries)).length > prevVisible) break;
-          targetBytes += 4 * 1024 * 1024;
-        }
-        if (previous) {
-          rebaseHistory(previous, transcript, this.pending, gen);
-          this.t = transcript;
-          this.limit += PAGE;
-          this.earlier = true;
-          this.historyBytes = targetBytes;
-        }
-        this.truncated = tail.truncated;
-        this.historyLoading = false;
-        this.grew = true;
-        this.syncAsking?.();
-        if (this.chatVisible()) { this.cacheShown(cx); cx.notify(); }
-        this.loadUsageLimits(this.terminal(), kind, cx);
-        if (!previous && (kind === "codex" || kind === "claude") && this.term && this.terminal()?.status !== "working" && !this.codexHandoff?.seeded) {
-          const term = this.term;
-          cx.spawn(async () => {
-            try {
-              const r = await hc(["read", term, "--lines", "80"]);
-              if (gen !== this.gen || this.term !== term || this.terminal()?.status === "working" || this.codexHandoff?.seeded) return;
-              if (r?.stdout != null) this.codexHandoff?.seedIdleScreen(liveSnapshot(r.stdout, kind));
-            } catch {}
-          });
-        }
-      } catch (error) {
-        if (gen !== this.gen) return;
-        this.historyLoading = false;
-        this.error = String(error?.message ?? error);
-        cx.notify();
-        if (previousTail) {
-          tail = previousTail;
-          this.historyTail = tail;
-          tailState.tail = tail;
-        } else {
-          // Initial load failed (e.g. transient I/O or timeout on a large log):
-          // retry with backoff instead of leaving the conversation empty forever.
-          for (const waitMs of [1500, 3000, 5000]) {
-            await sleep(cx, waitMs);
-            if (gen !== this.gen) return;
-            try {
-              tail = new Tail(file, on, this.historyBytes);
-              let retryLines;
-              if (kind === "codex") {
-                const initial = await inheritedHistory(file, on, this.historyBytes);
-                tail.offset = initial.offset;
-                tail.truncated = initial.truncated;
-                retryLines = initial.lines;
-              } else {
-                retryLines = await tail.read();
+        try {
+          const prevVisible = previous ? withChanges(compactSettings(previous.entries)).length : 0;
+          let targetBytes = moreBytes ?? this.historyBytes;
+          let lines, transcript;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            if (kind === "codex") {
+              const initial = await inheritedHistory(file, on, targetBytes);
+              if (gen !== this.gen) return;
+              tail.offset = initial.offset;
+              tail.truncated = initial.truncated;
+              lines = initial.lines;
+            } else {
+              if (attempt > 0) {
+                tail = new Tail(file, on, targetBytes);
+                this.historyTail = tail;
+                tailState.tail = tail;
               }
+              lines = await tail.read();
               if (gen !== this.gen) return;
-              this.historyTail = tail;
-              tailState.tail = tail;
-              for (const line of retryLines) this.t.feed(line);
-              this.truncated = tail.truncated;
-              this.error = null;
-              this.grew = true;
-              this.syncAsking?.();
-              if (this.chatVisible()) { this.cacheShown(cx); cx.notify(); }
-              break;
-            } catch (retryErr) {
-              if (gen !== this.gen) return;
-              this.error = String(retryErr?.message ?? retryErr);
-              cx.notify();
             }
+            transcript = previous ? new Transcript(kind) : this.t;
+            for (const line of lines) transcript.feed(line);
+            if (!previous || !tail.truncated) break;
+            if (withChanges(compactSettings(transcript.entries)).length > prevVisible) break;
+            targetBytes += 4 * 1024 * 1024;
           }
-          if (this.error) return;
+          if (previous) {
+            rebaseHistory(previous, transcript, this.pending, gen);
+            this.t = transcript;
+            this.limit += PAGE;
+            this.earlier = true;
+            this.historyBytes = targetBytes;
+          }
+          this.truncated = tail.truncated;
+          this.historyLoading = false;
+          this.grew = true;
+          this.lastLogGrowthAt = Date.now();
+          this.lastTailReadAt = Date.now();
+          this.syncAsking?.();
+          if (this.chatVisible()) { this.cacheShown(cx); cx.notify(); }
+          this.loadUsageLimits(this.terminal(), kind, cx);
+          if (!previous && (kind === "codex" || kind === "claude") && this.term && this.terminal()?.status !== "working" && !this.codexHandoff?.seeded) {
+            const term = this.term;
+            cx.spawn(async () => {
+              try {
+                const r = await hc(["read", term, "--lines", "80"]);
+                if (gen !== this.gen || this.term !== term || this.terminal()?.status === "working" || this.codexHandoff?.seeded) return;
+                if (r?.stdout != null) this.codexHandoff?.seedIdleScreen(liveSnapshot(r.stdout, kind));
+              } catch {}
+            });
+          }
+        } catch (error) {
+          if (gen !== this.gen) return;
+          this.historyLoading = false;
+          this.error = String(error?.message ?? error);
+          cx.notify();
+          if (previousTail) {
+            tail = previousTail;
+            this.historyTail = tail;
+            tailState.tail = tail;
+          } else {
+            // Initial load failed (e.g. transient I/O or timeout on a large log):
+            // retry with backoff instead of leaving the conversation empty forever.
+            for (const waitMs of [1500, 3000, 5000]) {
+              await sleep(cx, waitMs);
+              if (gen !== this.gen) return;
+              try {
+                tail = new Tail(file, on, this.historyBytes);
+                let retryLines;
+                if (kind === "codex") {
+                  const initial = await inheritedHistory(file, on, this.historyBytes);
+                  tail.offset = initial.offset;
+                  tail.truncated = initial.truncated;
+                  retryLines = initial.lines;
+                } else {
+                  retryLines = await tail.read();
+                }
+                if (gen !== this.gen) return;
+                this.historyTail = tail;
+                tailState.tail = tail;
+                for (const line of retryLines) this.t.feed(line);
+                this.truncated = tail.truncated;
+                this.error = null;
+                this.grew = true;
+                this.lastLogGrowthAt = Date.now();
+                this.lastTailReadAt = Date.now();
+                this.syncAsking?.();
+                if (this.chatVisible()) { this.cacheShown(cx); cx.notify(); }
+                break;
+              } catch (retryErr) {
+                if (gen !== this.gen) return;
+                this.error = String(retryErr?.message ?? retryErr);
+                cx.notify();
+              }
+            }
+            if (this.error) return;
+          }
         }
-      }
-      tailState.ready = true;
-      while (gen === this.gen) {
-        if (!this.chatVisible()) { await sleep(cx, 1000); continue; }
-        await this.readTailOnce(cx, tailState);
-        if (gen !== this.gen) return;
-        if (on) await sleep(cx, 1500);
-        else await waitForChange();
+        tailState.ready = true;
+        while (gen === this.gen) {
+          if (!this.chatVisible()) { await sleep(cx, 1000); continue; }
+          await this.readTailOnce(cx, tailState);
+          if (gen !== this.gen) return;
+          if (on) await sleep(cx, 1500);
+          else await waitForChange().catch(() => sleep(cx, 1500));
+        }
+      } finally {
+        tailState.alive = false;
       }
     });
   }
@@ -3110,16 +3302,19 @@ export default class Chat extends View {
     const entries = this.t?.entries ?? [];
     // Streaming replies/tools mutate in place; only new entries change the
     // settings projection. Avoid walking the full history on hover or resize.
-    const isWorking = typeof this.terminal === "function" && this.terminal()?.status === "working";
-    if (this.displaySource !== entries || this.displayCount !== entries.length || this.displayRevision !== this.t?.revision || this.displayWorking !== isWorking) {
+    const status = typeof this.terminal === "function" ? this.terminal()?.status : null;
+    const isWorking = status === "working";
+    const hideActiveChanges = isWorking || status === "blocked" || Boolean(this.pending?.length) || Boolean(this.stream);
+    if (this.displaySource !== entries || this.displayCount !== entries.length || this.displayRevision !== this.t?.revision || this.displayWorking !== isWorking || this.displayHideChanges !== hideActiveChanges) {
       this.displaySource = entries;
       this.displayCount = entries.length;
       this.displayRevision = this.t?.revision;
       this.displayWorking = isWorking;
+      this.displayHideChanges = hideActiveChanges;
       const compacted = compactSettings(entries);
       this.displayEntries = withChanges(compacted);
       this.foldedEntries = typeof foldThoughtProcess === "function"
-        ? foldThoughtProcess(this.displayEntries, compacted, { working: isWorking })
+        ? foldThoughtProcess(this.displayEntries, compacted, { working: isWorking, hideActiveChanges })
         : this.displayEntries;
       this.cachedTasks = typeof extractTasks === "function" ? extractTasks(entries) : null;
       this.cachedSessionChanges = typeof summarizeSessionChanges === "function" ? summarizeSessionChanges(this.displayEntries) : null;
@@ -3249,6 +3444,7 @@ export default class Chat extends View {
     this.input.set_value("");
     this.attach = [];
     this.off = 0;
+    this.lastUserActivityAt = Date.now();
     // Regular messages wait for a free turn; commands retain their immediate behavior.
     if (!/^[\/!]/.test(text) && context.scope) {
       const direct = this.outbox.canSendDirect(context);
@@ -3298,6 +3494,7 @@ export default class Chat extends View {
   async deliver(text, files, cx, options = {}) {
     const target = options.target ?? this.term;
     if (options.valid && !options.valid()) throw new Error("The conversation changed; message remains queued.");
+    this.lastUserActivityAt = Date.now();
     if (/^\/(?:resume|fork|new|clear|reset)(?:\s|$)/.test(text)) {
       this.side = { open: false, items: [], off: 0, viewH: 0, contentH: 0 };
       this.resetOutline();
@@ -3747,9 +3944,51 @@ export default class Chat extends View {
         .size(18).opacity(isCopied ? 1 : 0.32).hover((s) => s.opacity(1).bg(t.hover).text_color(t.foreground))));
   }
 
+  shimmerPill(label, t, opts = {}) {
+    const dark = typeof settings === "function" ? Boolean(settings().dark) : true;
+    const accent = opts.color ?? t.working ?? t.accent ?? "#e5c07b";
+    const fg = t.foreground ?? (dark ? "#e6edf3" : "#1f2328");
+    const textSize = opts.textSize ?? 12.5;
+    const compact = Boolean(opts.compact);
+    const orb = div().relative().size(15).flex().items_center().justify_center().flex_none()
+      .child(div().absolute().inset_0().rounded_full().bg(withAlpha(accent, dark ? 0.30 : 0.22))
+        .loop("opacity", { from: 0.15, to: 0.78, period: 1400, easing: "ease-in-out" }))
+      .child(div().text_size(11).text_color(accent).frames(SPINNER, 85));
+    const textEl = div().font_medium().text_size(textSize).text_color(fg)
+      .loop("opacity", { from: 0.56, to: 1.0, period: 1650, easing: "ease-in-out" })
+      .when(Boolean(opts.truncate), (el) => el.flex_1().min_w(0).truncate())
+      .child(label);
+    return h_flex().items_center().gap(7)
+      .px(compact ? 9 : 10).py(compact ? 3 : 4).rounded(999)
+      .bg(withAlpha(accent, dark ? 0.10 : 0.08))
+      .border_1().border_color(withAlpha(accent, dark ? 0.26 : 0.22))
+      .when(Boolean(opts.id), (el) => el.id(opts.id))
+      .when(Boolean(opts.clickable), (el) => el.cursor_pointer().hover((s) => s.bg(withAlpha(accent, dark ? 0.16 : 0.14))))
+      .when(typeof opts.onClick === "function", (el) => el.on_click(opts.onClick))
+      .when(Boolean(opts.truncate), (el) => el.min_w(0).max_w("100%"))
+      .when(!opts.truncate, (el) => el.w_auto().self_start())
+      .child(orb)
+      .child(textEl)
+      .when(Boolean(opts.trailing), (el) => el.child(opts.trailing));
+  }
+
   thoughtGroupView(e, t, last) {
-    const id = e.key, open = this.open.has(id);
-    const working = last && !e.hasReply && this.terminal()?.status === "working";
+    const id = e.key;
+    const working = Boolean(e.active) || (last && !e.hasReply && this.terminal()?.status === "working");
+    const open = working
+      ? !this.closedWhileWorking?.has(id)
+      : this.open.has(id);
+    const onToggle = (_ev, cx) => {
+      if (working) {
+        this.closedWhileWorking ??= new Set();
+        open ? this.closedWhileWorking.add(id) : this.closedWhileWorking.delete(id);
+        this.anchorCard = true;
+        if (!open && this.t?.entries?.length) this.cacheShown?.(cx);
+        cx.notify();
+        return;
+      }
+      this.toggleCard(id, cx, open);
+    };
     const parts = [];
     if (e.thoughtCount > 1) parts.push(`${e.thoughtCount} thoughts`);
     if (e.toolCount > 0) parts.push(`${e.toolCount} ${e.toolCount === 1 ? "tool" : "tools"}`);
@@ -3757,56 +3996,77 @@ export default class Chat extends View {
     const label = working
       ? (e.toolCount > 0 ? `Thinking · ${e.toolCount} ${e.toolCount === 1 ? "tool" : "tools"}` : "Thinking…")
       : (parts.length ? `Thought · ${parts.join(" · ")}` : "Thought");
+    const chevron = svg(`mods/chat/icons/${open ? "chevron-down" : "chevron"}.svg`).size(12).flex_none().text_color(working ? (t.working ?? t.dim) : t.dim);
+    const header = working
+      ? this.shimmerPill(label, t, { id, clickable: true, onClick: onToggle, trailing: chevron })
+      : h_flex().id(id).w_auto().self_start().px(8).py(4).gap(6).items_center().rounded(8)
+          .cursor_pointer().text_size(12.5).text_color(open ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click(onToggle)
+          .child(div().font_medium().child(label))
+          .child(chevron);
+    const dark = typeof settings === "function" ? Boolean(settings().dark) : true;
+    const accent = t.working ?? t.accent ?? "#e5c07b";
+    const railColor = working ? withAlpha(accent, 0.42) : t.border;
+    const steps = e.steps ?? [];
+    const hasStream = Boolean(this.stream) && (typeof agentKind === "function" ? Boolean(this.streamShown?.()) : true);
+    const liveRun = working && last && !hasStream ? this.running : null;
+    const wrapFocus = (child, stepKey) => v_flex().id(`focus-${stepKey}`).w_full().min_w(0).px(8).py(5).rounded(8)
+      .bg(withAlpha(accent, dark ? 0.07 : 0.05))
+      .border_1().border_color(withAlpha(accent, dark ? 0.22 : 0.18))
+      .child(child);
     return v_flex().w_full().min_w(0)
-      .child(h_flex().id(id).w_auto().self_start().px(8).py(4).gap(6).items_center().rounded(8)
-        .cursor_pointer().text_size(12.5).text_color(open ? t.foreground : t.muted)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_ev, cx) => this.toggleCard(id, cx, open))
-        .when(working, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.working).frames(SPINNER, 90)))
-        .child(div().font_medium().child(label))
-        .child(svg(`mods/chat/icons/${open ? "chevron-down" : "chevron"}.svg`).size(12).flex_none().text_color(t.dim)))
-      .when(open, (el) => el.child(v_flex().mt(6).pl(12).py(2).gap(8).border_l(2).border_color(t.border)
-        .children((e.steps ?? []).map((step, idx) => {
+      .child(header)
+      .when(open, (el) => el.child(v_flex().mt(6).pl(12).py(2).gap(8).border_l(2).border_color(railColor)
+        .children(steps.map((step, idx) => {
+          const isFocus = working && !liveRun && idx === steps.length - 1;
+          let node;
           if (step.kind === "thinking") {
             const subId = `tg-think-toggle-${step.key ?? idx}`;
             const subOpen = this.open.has(subId);
             const preview = summaryLine(step.text ?? "");
-            return v_flex().w_full().min_w(0)
+            node = v_flex().w_full().min_w(0)
               .child(h_flex().id(subId).w_full().min_w(0).px(6).py(3).gap(6).items_center().rounded(6)
-                .cursor_pointer().text_size(12).text_color(subOpen ? t.foreground : t.dim)
+                .cursor_pointer().text_size(12).text_color(subOpen || isFocus ? t.foreground : t.dim)
                 .hover((s) => s.bg(t.hover).text_color(t.muted))
                 .on_click((_ev, cx) => this.toggleCard(subId, cx, subOpen))
+                .when(isFocus, (row) => row.child(div().size(6).flex_none().rounded_full().bg(accent)
+                  .loop("opacity", { from: 0.30, to: 1.0, period: 1200, easing: "ease-in-out" })))
                 .child(div().flex_none().font_medium().child("Thought"))
-                .when(Boolean(preview) && !subOpen, (row) => row.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(preview)))
+                .when(Boolean(preview) && !subOpen, (row) => row.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(isFocus ? t.muted : t.dim).child(preview)))
                 .child(svg(`mods/chat/icons/${subOpen ? "chevron-down" : "chevron"}.svg`).size(11).flex_none().text_color(t.dim)))
               .when(subOpen, (row) => row.child(div().mt(4).mb(2).pl(10).border_l(2).border_color(t.border)
                 .text_size(12.5).line_height("20px").text_color(t.muted)
                 .child(this.markdown(`tg-think-${step.key ?? idx}`, step.text ?? ""))));
-          }
-          if (step.kind === "tools") {
-            return this.tools(step, t, false);
-          }
-          if (step.kind === "assistant") {
-            return div().id(`tg-note-row-${step.key ?? idx}`).w_full().min_w(0).py(2)
+          } else if (step.kind === "tools") {
+            node = this.tools(step, t, isFocus);
+          } else if (step.kind === "assistant") {
+            node = div().id(`tg-note-row-${step.key ?? idx}`).w_full().min_w(0).py(2)
               .text_size(13.5).line_height("22px").text_color(t.foreground)
               .child(this.markdown(`tg-note-${step.key ?? idx}`, step.text ?? ""));
+          } else {
+            node = div();
           }
-          return div();
-        }))));
+          return isFocus ? wrapFocus(node, step.key ?? idx) : node;
+        }))
+        .when(Boolean(liveRun), (rail) => rail.child(this.liveFocusView(liveRun, t, steps)))));
   }
 
   thinkingView(e, t, last) {
     const id = `think-${e.key}`, open = this.open.has(id);
     const working = last && this.terminal()?.status === "working";
+    const chevron = svg(`mods/chat/icons/${open ? "chevron-down" : "chevron"}.svg`).size(12).flex_none().text_color(working ? (t.working ?? t.dim) : t.dim);
+    const header = working
+      ? this.shimmerPill("Thinking…", t, { id, clickable: true, onClick: (_e, cx) => this.toggleCard(id, cx, open), trailing: chevron })
+      : h_flex().id(id).w_auto().self_start().px(8).py(4).gap(6).items_center().rounded(8)
+          .cursor_pointer().text_size(12.5).text_color(open ? t.foreground : t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.toggleCard(id, cx, open))
+          .child(div().font_medium().child("Thought"))
+          .child(chevron);
     return v_flex().w_full().min_w(0)
-      .child(h_flex().id(id).w_auto().self_start().px(8).py(4).gap(6).items_center().rounded(8)
-        .cursor_pointer().text_size(12.5).text_color(open ? t.foreground : t.muted)
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => this.toggleCard(id, cx, open))
-        .when(working, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.working).frames(SPINNER, 90)))
-        .child(div().font_medium().child(working ? "Thinking…" : "Thought"))
-        .child(svg(`mods/chat/icons/${open ? "chevron-down" : "chevron"}.svg`).size(12).flex_none().text_color(t.dim)))
-      .when(open, el => el.child(div().mt(6).pl(12).border_l(2).border_color(t.border).text_size(12.5).line_height("20px").text_color(t.muted)
+      .child(header)
+      .when(open, el => el.child(div().mt(6).pl(12).border_l(2).border_color(working ? withAlpha(t.working ?? t.accent ?? "#e5c07b", 0.42) : t.border).text_size(12.5).line_height("20px").text_color(t.muted)
         .child(this.markdown(`think-md-${e.key}`, e.text))));
   }
 
@@ -4038,46 +4298,49 @@ export default class Chat extends View {
 
   changeBlock(entry, t) {
     const overview = cachedChangeOverview(entry.files), listKey = `file-list-${entry.key}`;
-    const expanded = this.open.has(listKey), files = expanded ? entry.files : entry.files.slice(0,3);
+    const multi = entry.files.length > 1;
+    const expanded = multi && this.open.has(listKey);
+    const files = expanded ? entry.files : [];
     const stats = (added,removed) => h_flex().gap(6).flex_none().text_size(12.5)
       .when(added!=null,el=>el.child(div().text_color(t.done).child(`+${added}`)))
       .when(removed!=null,el=>el.child(div().text_color(t.ansi1).child(`−${removed}`)));
     const title = div().id(`preview-change-${entry.key}`).w_auto().self_start().flex_none().truncate().text_size(14).font_semibold().cursor_pointer()
-      .when(entry.files.length===1,el=>el.hover(style=>style.text_color(t.accent)))
-      .on_click((_event,cx)=>this.openChanges(entry,cx))
-      .child(entry.files.length===1?`${entry.files[0].operation==='delete'?'Deleted':entry.files[0].operation==='add'?'Added':'Edited'} ${overview.labels[0]}`:`Edited ${entry.files.length} files`);
+      .when(!multi,el=>el.hover(style=>style.text_color(t.accent)).on_click((_event,cx)=>{cx.stop_propagation();this.openChanges(entry,cx);}))
+      .child(!multi?`${entry.files[0].operation==='delete'?'Deleted':entry.files[0].operation==='add'?'Added':'Edited'} ${overview.labels[0]}`:`Edited ${entry.files.length} files`);
     const chrome = /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(t.chrome) ? `${t.chrome.slice(0,7)}99` : t.chrome;
+    const dark = typeof settings === "function" ? Boolean(settings().dark) : true;
     let heading = h_flex().id(`change-heading-${entry.key}`).w_full().px(12).py(12).gap(10).items_center()
-      .bg(chrome).rounded_t(11).when(entry.files.length===1,el=>el.rounded_b(11))
-      .child(div().size(36).flex_none().rounded(10).when(settings().dark,el=>el.bg(t.chrome)).flex().items_center().justify_center()
+      .bg(chrome).rounded_t(11).when(!expanded,el=>el.rounded_b(11))
+      .when(multi,el=>el.cursor_pointer().hover(style=>style.bg(t.hover)).on_click((_event,cx)=>this.toggleCard(listKey,cx)))
+      .child(div().size(36).flex_none().rounded(10).when(dark,el=>el.bg(t.chrome)).flex().items_center().justify_center()
         .child(svg("mods/chat/icons/edit.svg").size(20).text_color(t.muted)))
       .child(v_flex().flex_1().min_w(0).gap(3)
-        .child(h_flex().w_full()
-          .child(entry.files.length===1?this.changeHover(`heading-${entry.key}`,title,entry.files[0],entry.key,t):title)
+        .child(h_flex().w_full().gap(6).items_center()
+          .child(!multi?this.changeHover(`heading-${entry.key}`,title,entry.files[0],entry.key,t):title)
+          .when(multi,el=>el.child(svg(`mods/chat/icons/${expanded?"chevron-down":"chevron"}.svg`).size(12).flex_none().text_color(t.dim)))
           .child(div().flex_1()))
         .child(stats(overview.added,overview.removed)))
       .child(div().id(`diff-toggle-${entry.key}`).flex_none().h(28).px(12).rounded_full().border(0.5)
-        .border_color(settings().dark?t.input:t.border).flex().items_center().justify_center()
+        .border_color(dark?t.input:t.border).flex().items_center().justify_center()
         .cursor_pointer().text_size(12).text_color(t.foreground)
-        .hover(style=>style.text_color(t.accent)).on_click((_event,cx)=>this.openChanges(entry,cx)).child("View changes"));
+        .hover(style=>style.text_color(t.accent))
+        .on_mouse_down("left",(_event,cx)=>cx.stop_propagation())
+        .on_click((_event,cx)=>{cx.stop_propagation();this.openChanges(entry,cx);}).child("View changes"));
     return v_flex().w_full().min_w(0).rounded(12).border(0.5).border_color(t.border).overflow_hidden()
       .on_size_change((size,cx)=>{const w=unzoom(size.width);this.changeWidths??={};if(this.changeWidths[entry.key]!==w){this.changeWidths[entry.key]=w;cx.notify();}})
       .child(heading)
-      .when(entry.files.length>1,el=>el.child(v_flex().border_t(settings().dark ? 1 : 0.5).border_color(t.border)
+      .when(expanded,el=>el.child(v_flex().border_t(dark ? 1 : 0.5).border_color(t.border)
         .children(files.map((file,index)=>{
           const id=`${entry.key}-${index}`;
           const row=h_flex().id(`file-${id}`).px(12).py(8).gap(8).items_center()
-            .when(index===files.length-1&&(entry.files.length<=3||expanded),el=>el.rounded_b(11))
+            .when(index===files.length-1,el=>el.rounded_b(11))
             .child(this.changeHover(id,div().w_auto().min_w(0).flex_none().truncate().text_size(13).cursor_pointer()
               .hover(style=>style.text_color(t.accent)).on_click((_event,cx)=>this.openChanges(entry,cx,index))
               .child(overview.labels[index]),file,entry.key,t))
             .child(div().flex_1())
             .child(stats(file.added,file.removed));
           return row;
-        }))))
-      .when(entry.files.length>3,el=>el.child(h_flex().id(`more-${entry.key}`).px(12).py(9).gap(8).items_center().border_t(settings().dark ? 1 : 0.5).border_color(t.border).rounded_b(11).cursor_pointer()
-        .hover(style=>style.bg(t.hover)).text_size(12.5).on_click((_event,cx)=>this.toggleCard(listKey,cx))
-        .child(expanded?"Show fewer files":`Show ${entry.files.length-3} more files`).child(div().child(expanded?"▴":"▾"))));
+        }))));
   }
 
   shellDetails(id, item, t, running) {
@@ -4972,6 +5235,9 @@ export default class Chat extends View {
     });
     this.mountedRows = nextMounted;
     if (aboveCullTransition) this.suppressTopShift = true;
+    const runningInGroup = Boolean(this.running) && !streamText
+      && lastRendered?.kind === "thought_group"
+      && Boolean(lastRendered.active || this.terminal()?.status === "working");
     const content = v_flex().id("content").absolute().left(0).right(0).top(this.contentH > 0 ? this.viewH - this.contentH + this.off : 0).pl(leftSide).pr(rightSide).py(24).gap(0)
       .on_size_change((size, cx) => {
         const h = unzoom(size.height);
@@ -5034,7 +5300,7 @@ export default class Chat extends View {
           .child(this.historyLoading ? "Loading earlier history…" : "Load earlier history"))))
       .children(rowElements)
       .when(Boolean(streamText), (el) => el.child(v_flex().w_full().mt(streamMt).child(this.entry({ kind: "assistant", text: streamText, key: "streaming" }, t, true))))
-      .when(Boolean(this.running), (el) => el.child(v_flex().w_full().mt(runMt).child(this.runningView(t))))
+      .when(Boolean(this.running) && !runningInGroup, (el) => el.child(v_flex().w_full().mt(runMt).child(this.runningView(t))))
 ;
 
     const scroll = div().id("scroll").relative().flex_1().min_h(0).overflow_hidden()
@@ -5168,9 +5434,10 @@ export default class Chat extends View {
     return true;
   }
 
-  answerQuestionCard(entry, text, cx, optionIndex = null) {
+  answerQuestionCard(entry, text, cx, optionIndex = null, questionIndex = null) {
     const reply = String(text ?? "").trim();
     if (!reply) return;
+    const multiQ = (entry?.questions?.length ?? 1) > 1;
     if (entry?.interactive && this.term) {
       if (this.promptBusy) return;
       this.promptBusy = true;
@@ -5184,18 +5451,36 @@ export default class Chat extends View {
             screen = (r?.stdout ?? "").replace(/\s+$/, "");
             q = screen ? parsePrompt(screen) : null;
           }
-          if (q) {
+          let wrongQuestion = false;
+          if (q && multiQ && Number.isInteger(questionIndex) && entry.questions?.[questionIndex]) {
+            const norm = (s) => String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+            const screenNorm = norm(q.prompt || screen);
+            const matchesQuestion = (eq) => {
+              const probes = [eq?.question, eq?.header, eq?.title]
+                .map((s) => norm(s))
+                .filter((s) => s.length >= 4);
+              return probes.some((p) => screenNorm.includes(p) || (p.length > 20 && screenNorm.includes(p.slice(0, 20))));
+            };
+            if (!matchesQuestion(entry.questions[questionIndex]) &&
+                entry.questions.some((eq, i) => i !== questionIndex && matchesQuestion(eq))) {
+              wrongQuestion = true;
+            }
+          }
+          if (q && !wrongQuestion) {
+            const allowFallback = !multiQ && Number.isInteger(optionIndex) && optionIndex >= 0 &&
+              optionIndex < (entry.questions?.[0]?.options?.length ?? q.options.length);
             const idx = typeof matchOptionIndex === "function"
-              ? matchOptionIndex(q.options, reply, optionIndex)
-              : (Number.isInteger(optionIndex) && optionIndex >= 0 && optionIndex < q.options.length ? optionIndex : -1);
+              ? matchOptionIndex(q.options, reply, allowFallback ? optionIndex : null)
+              : (allowFallback && optionIndex < q.options.length ? optionIndex : -1);
             if (idx >= 0) {
               const isMulti = Boolean(q.multi && q.boxes?.[idx]);
               const keys = isMulti ? toggleChoice(q.selected, idx) : choose(q.selected, idx);
               await this.sendKeySequence(keys, cx);
-              if (!isMulti && (entry.questions?.length ?? 1) <= 1) {
+              if (!isMulti && !multiQ) {
                 entry.answered = true;
                 entry.answer = reply;
-                this.t?.answerQuestion?.(reply, entry.id ?? null);
+                entry.answers = [reply];
+                this.t?.answerQuestion?.(reply, entry.id ?? null, [reply], false);
               }
               await this.refreshPromptScreen(cx, 220);
               return;
@@ -5208,7 +5493,9 @@ export default class Chat extends View {
             this.idleAsk = ask || (st === "blocked" ? null : "menu");
             this.syncAsking?.();
           }
-          this.error = "Unable to match this option in the terminal menu — pick from the box below or click Show terminal.";
+          this.error = wrongQuestion
+            ? "Please answer the current question shown in the box below first."
+            : "Unable to match this option in the terminal menu — pick from the box below or click Show terminal.";
         } finally {
           this.promptBusy = false;
           cx.notify();
@@ -5224,7 +5511,14 @@ export default class Chat extends View {
     }
     entry.answered = true;
     entry.answer = reply;
-    this.t?.answerQuestion?.(reply, entry.id ?? null);
+    if (multiQ && Number.isInteger(questionIndex)) {
+      const next = Array.isArray(entry.answers) ? [...entry.answers] : new Array(entry.questions.length).fill(null);
+      next[questionIndex] = reply;
+      entry.answers = next;
+    } else {
+      entry.answers = [reply];
+    }
+    this.t?.answerQuestion?.(reply, entry.id ?? null, entry.answers, false);
     this.syncAsking?.();
     this.off = 0;
     if (context.scope) {
@@ -5241,8 +5535,12 @@ export default class Chat extends View {
     const active = !e.answered && !e.closed;
     const questions = e.questions ?? [];
     const hasOptions = questions.some((q) => (q.options?.length ?? 0) > 0);
+    const hasPerQuestionAnswer = Boolean(e.answered) && (
+      (Array.isArray(e.answers) && e.answers.some(Boolean)) ||
+      (questions.length === 1 && Boolean(e.answer))
+    );
     const statusText = e.answered
-      ? (e.answer ? `Answered: ${e.answer}` : "Answered")
+      ? (hasPerQuestionAnswer ? "Answered" : (e.answer ? `Answered: ${e.answer}` : "Answered"))
       : e.closed
         ? "Closed"
         : hasOptions
@@ -5256,12 +5554,30 @@ export default class Chat extends View {
     for (let qi = 0; qi < questions.length; qi++) {
       const q = questions[qi];
       const qBox = v_flex().w_full().min_w(0).gap(6);
-      if (q.header && q.header !== q.question) {
-        qBox.child(div().text_size(11).font_semibold().text_color(t.muted).child(q.header));
+      if (qi > 0) qBox.pt(8).border_t(1).border_color(t.border);
+      if (questions.length > 1 || (q.header && q.header !== q.question)) {
+        const hdr = h_flex().w_full().min_w(0).gap(6).items_center();
+        if (questions.length > 1) {
+          hdr.child(div().flex_none().px(5).py(1).rounded(4).bg(t.background).border_1().border_color(t.border)
+            .text_size(10).font_semibold().text_color(t.muted).child(`Q${qi + 1}`));
+        }
+        if (q.header && q.header !== q.question) {
+          hdr.child(div().flex_1().min_w(0).text_size(11).font_semibold().text_color(t.muted).child(q.header));
+        }
+        qBox.child(hdr);
       }
       const body = q.question || q.title;
       if (body) {
         qBox.child(div().w_full().min_w(0).text_color(t.foreground).child(this.markdown(`qc-${e.key}-${qi}`, body)));
+      }
+      const chosen = Array.isArray(e.answers) && e.answers[qi]
+        ? e.answers[qi]
+        : (questions.length === 1 && e.answer ? e.answer : null);
+      if (e.answered && chosen) {
+        qBox.child(h_flex().w_full().min_w(0).px(10).py(6).gap(6).items_start().rounded(8)
+          .bg(t.background).border_1().border_color(t.accent)
+          .child(div().flex_none().text_size(11.5).font_semibold().text_color(t.accent).child("✓"))
+          .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(chosen)));
       }
       if (active && q.options?.length) {
         const hasDesc = q.options.some((opt) => Boolean(opt.description));
@@ -5270,7 +5586,7 @@ export default class Chat extends View {
         for (let oi = 0; oi < q.options.length; oi++) {
           const opt = q.options[oi];
           const reply = multiQ && !e.interactive ? `${q.header || `Q${qi + 1}`}: ${opt.label}` : opt.label;
-          const btn = this.button(`qc-${e.key}-${qi}-${oi}`, opt.label, (_, cx) => this.answerQuestionCard(e, reply, cx, oi), t, oi === 0);
+          const btn = this.button(`qc-${e.key}-${qi}-${oi}`, opt.label, (_, cx) => this.answerQuestionCard(e, reply, cx, oi, qi), t, oi === 0);
           if (hasDesc && opt.description) {
             optWrap.child(h_flex().w_full().min_w(0).gap(8).items_center()
               .child(btn)
@@ -5282,6 +5598,12 @@ export default class Chat extends View {
         qBox.child(optWrap);
       }
       card.child(qBox);
+    }
+    if (e.answered && questions.length > 1 && !hasPerQuestionAnswer && e.answer) {
+      card.child(h_flex().w_full().min_w(0).px(10).py(6).gap(6).items_start().rounded(8)
+        .bg(t.background).border_1().border_color(t.accent)
+        .child(div().flex_none().text_size(11.5).font_semibold().text_color(t.accent).child("✓"))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(e.answer)));
     }
     return card;
   }
@@ -5457,9 +5779,13 @@ export default class Chat extends View {
           .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked)
             .tooltip(this.t.issue.message).child("Usage limit reached · queued messages are paused"))
           .child(this.button("usage-terminal", "Show TUI", (_e, cx) => this.showTerminal(cx), t)))))
-      .when(showWorkingRow, (el) => el.child(h_flex().w_full().justify_center().child(h_flex().w_full().max_w(COL_MAX_W).px(6).gap(8).items_center().text_size(12).text_color(waitingReply ? t.blocked : t.muted)
-        .child(div().flex_none().text_color(t.working).frames(SPINNER, 90))
-        .child(div().flex_1().min_w(0).truncate().child(workingText))
+      .when(showWorkingRow, (el) => el.child(h_flex().w_full().justify_center().child(h_flex().w_full().max_w(COL_MAX_W).px(2).gap(8).items_center()
+        .child(waitingReply
+          ? h_flex().flex_1().min_w(0).px(4).gap(8).items_center().text_size(12).text_color(t.blocked)
+              .child(div().flex_none().text_color(t.blocked).frames(SPINNER, 90))
+              .child(div().flex_1().min_w(0).truncate().child(workingText))
+          : h_flex().flex_1().min_w(0).items_center()
+              .child(this.shimmerPill(workingText, t, { textSize: 12, truncate: true, compact: true })))
         .when(inlineQueue, row => row.child(this.outboxView(t, true))))))
       .when((status === "blocked" || Boolean(this.idleAsk)) && Boolean(this.t), (el) => el.child(h_flex().w_full().justify_center()
         .child(div().w_full().max_w(COL_MAX_W).child(this.promptBox("The agent is asking:", t)))))

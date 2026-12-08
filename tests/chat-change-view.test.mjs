@@ -33,3 +33,72 @@ test('a visible right sidebar suppresses hover previews regardless of its select
  assert.equal(sidebarVisible({id:'root',children:[{id:'panel',hidden:false}]}),true);
  assert.equal(sidebarVisible({id:'root'}),false);
 });
+
+test('changeBlock hides all file rows by default and expands on heading click',async()=>{
+ const {runInNewContext}=await import('node:vm');
+ const mainSource=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
+ const start=mainSource.indexOf('  changeBlock(');
+ const end=mainSource.indexOf('\n  shellDetails(');
+ const part=mainSource.slice(start,end);
+ const elements=new Map();
+ function el(){
+  const node={nodeId:null,click:null};
+  const proxy=new Proxy(node,{
+   get(target,prop){
+    if(prop in target) return target[prop];
+    return (...args)=>{
+     if(prop==='id'){target.nodeId=args[0];elements.set(args[0],target);}
+     if(prop==='on_click') target.click=args[0];
+     if(prop==='when'&&args[0]) args[1](proxy);
+     return proxy;
+    };
+   },
+  });
+  return proxy;
+ }
+ const ChatProto=runInNewContext(`class X {\n${part}\n}\nX.prototype`,{
+  div:el,v_flex:el,h_flex:el,svg:el,
+  unzoom:(v)=>v,
+  settings:()=>({dark:true}),
+  cachedChangeOverview:(list)=>({added:12,removed:3,labels:list.map((f)=>f.path)}),
+ });
+ const opened=[];
+ const view={
+  __proto__:ChatProto,
+  open:new Set(),
+  changeHover:(_id,trigger)=>trigger,
+  toggleCard(key){this.open.has(key)?this.open.delete(key):this.open.add(key);},
+  openChanges(entry){opened.push(entry.key);},
+ };
+ const entry={
+  key:'ch-1',
+  files:[
+   {path:'a.js',added:5,removed:1},
+   {path:'b.js',added:4,removed:1},
+   {path:'c.js',added:3,removed:1},
+  ],
+ };
+ const theme={chrome:'#222',border:'#333',input:'#444',hover:'#555',muted:'#888',dim:'#777',foreground:'#fff',accent:'#0af',done:'#0f0',ansi1:'#f00'};
+
+ // Default collapsed: 0 file rows shown.
+ elements.clear();
+ view.changeBlock(entry,theme);
+ assert.ok(elements.has('change-heading-ch-1'));
+ assert.ok(!elements.has('file-ch-1-0'),'must show 0 file rows by default');
+ assert.ok(!elements.has('file-ch-1-1'));
+ assert.ok(!elements.has('file-ch-1-2'));
+
+ // Clicking heading expands all file rows.
+ elements.get('change-heading-ch-1').click({},{notify(){}});
+ elements.clear();
+ view.changeBlock(entry,theme);
+ assert.ok(elements.has('file-ch-1-0'));
+ assert.ok(elements.has('file-ch-1-1'));
+ assert.ok(elements.has('file-ch-1-2'));
+
+ // Clicking View changes calls openChanges with stop_propagation.
+ let stopped=false;
+ elements.get('diff-toggle-ch-1').click({},{stop_propagation(){stopped=true;}});
+ assert.equal(stopped,true);
+ assert.deepEqual(opened,['ch-1']);
+});

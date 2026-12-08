@@ -419,6 +419,24 @@ export default class Pane extends View {
       .when(questioning, (el) => el.child(questionBadge(t)))
       .when(pair.term.status === "working" && !blocked, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)))
       .when(blocked, (el) => el.child(needsYouBadge(t)))
+      .when(chatMode, (el) => el.child(div().id(`chat-refresh-${p.pane}`).size(26).flex_none()
+        .flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Refresh & resync from TUI")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          const at = Date.now();
+          this.refreshingAt = at;
+          setShared("chat.refresh", { term: pair.term.address, at });
+          run("chat.refresh");
+          cx.notify();
+          cx.spawn(async (cx) => {
+            await new Promise((resolve) => cx.timer.after(800, resolve));
+            if (this.refreshingAt === at) { this.refreshingAt = 0; cx.notify(); }
+          });
+        })
+        .child(svg("mods/chat/icons/refresh.svg").size(14)
+          .when(Boolean(this.refreshingAt), (s) => s.spin(700)))))
       .when(chatMode, (el) => el.child(div().id(`chat-search-${p.pane}`).size(26).flex_none()
         .flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.muted)
         .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Search conversation")
